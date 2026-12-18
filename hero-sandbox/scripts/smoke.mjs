@@ -12,7 +12,7 @@ import { extname, join } from 'node:path';
 const heroId = process.argv[2] ?? 'paragon';
 const out = process.argv[3] ?? `smoke-${heroId}.png`;
 const extra = process.argv[4] ? readFileSync(process.argv[4], 'utf8') : '';
-const root = new URL('../dist/', import.meta.url).pathname;
+const root = process.env.DIST ? process.env.DIST.replace(/\/?$/, '/') : new URL('../dist/', import.meta.url).pathname;
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json' };
 const server = createServer(async (req, res) => {
   try {
