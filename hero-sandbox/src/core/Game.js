@@ -12,12 +12,17 @@ import { UI } from '../ui/UI.js';
 import { Hero } from '../player/Hero.js';
 import { POWER_SETS } from '../powers/index.js';
 import { RenderPipeline } from '../render/RenderPipeline.js';
+import { Weather } from '../world/Weather.js';
+import { Surfaces } from '../world/Surfaces.js';
+import { HeroMotion } from '../player/Motion.js';
 
 /**
  * Root object. Everything receives `game` and reaches siblings through it:
  *   game.R (Rapier), game.renderer, game.scene, game.camera, game.cameraRig
  *   game.physics, game.input, game.events, game.fx, game.audio
  *   game.world (City), game.destruction, game.npcs, game.ui, game.hero
+ *   game.weather (wind/rain/wet), game.surfaces, game.heroMotion, game.renderPipeline
+ *   game.missions, game.progress (set by npcs.init)
  *   game.time (real seconds), game.timeScale (world time multiplier; hero runs in real time)
  *   game.quality: 'low'|'medium'|'high'  (auto-picked; systems should scale budgets with it)
  *
@@ -61,6 +66,11 @@ export class Game {
     await this.world.build();
     this.destruction = new Destruction(this);
     this.destruction.init();
+    this.weather = new Weather(this);
+    this.weather.init();
+    this.surfaces = new Surfaces(this);
+    this.surfaces.init();
+    this.heroMotion = new HeroMotion(this);
     this.npcs = new NPCManager(this);
     this.npcs.init();
     this.ui = new UI(this);
@@ -179,10 +189,13 @@ export class Game {
       this._updateHitStop();
       const wdt = dt * this.timeScale;
       this.hero?.update(dt);
+      if (this.hero) this.heroMotion.update(this.hero, dt);
       this.npcs.update(wdt);
       this.destruction.update(wdt);
       this.physics.step(wdt);
       this.world.update(dt);
+      this.weather.update(dt);
+      this.surfaces.update(dt);
       this.fx.update(wdt);
     }
     this.cameraRig.update(dt);
