@@ -75,6 +75,7 @@ export const CSS = /* css */ `
 .hs-meter > b { position: absolute; inset: 0; transform-origin: left; background: #fff; opacity: .55; transition: transform .6s ease-in .25s; }
 .hs-meter.e > i { background: linear-gradient(180deg, #8fe8ff, #2f8cff); }
 .hs-meter.low > i { background: linear-gradient(180deg, #ff8a7a, #e01f1f); animation: hs-blink .6s infinite; }
+.hs-meter.x.ready { border-color: var(--pop); box-shadow: 0 0 ${U(10)} var(--pop); animation: hs-blink .5s infinite; }
 .hs-meter-label { position: absolute; right: ${U(4)}; top: 50%; transform: translateY(-50%) skew(18deg); font-size: ${U(7.5)}; font-weight: 900; letter-spacing: .1em; text-shadow: 0 0 2px #000; }
 .hs-tr { position: absolute; right: calc(var(--sr) + ${U(12)}); top: calc(var(--st) + ${U(8)}); text-align: right; display: flex; flex-direction: column; align-items: flex-end; gap: ${U(2)}; }
 .hs-speed { font-size: ${U(26)}; line-height: 1; color: #fff; }

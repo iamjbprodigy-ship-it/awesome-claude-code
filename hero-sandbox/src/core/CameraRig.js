@@ -26,6 +26,7 @@ export class CameraRig {
     this.fovKick = 0;
     this.sensitivity = 0.0035;
     this.touchSensitivity = 0.006;
+    this.invertY = false;
     this.target = new THREE.Vector3();
   }
 
@@ -33,7 +34,7 @@ export class CameraRig {
     const input = this.game.input;
     const sens = input.isTouch ? this.touchSensitivity : this.sensitivity;
     this.yaw -= input.look.x * sens;
-    this.pitch -= input.look.y * sens;
+    this.pitch -= input.look.y * sens * (this.invertY ? -1 : 1);
     this.pitch = THREE.MathUtils.clamp(this.pitch, -1.35, 1.2);
 
     const hero = this.game.hero;

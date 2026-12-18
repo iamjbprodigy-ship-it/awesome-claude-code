@@ -255,20 +255,42 @@ export class PropSystem {
       // keep the hero spawn clear
       return Math.hypot(x - spawn.x, z - spawn.z) < 6;
     };
+    const W = this.game.world;
+    const hasGround = typeof W.groundHeightAt === 'function';
     const place = (type, x, z, rot, r = 2) => {
       if (want[type] <= 0 || blocked(x, z, type === 'car' ? 1.2 : 0.6) || !free(x, z, r)) return false;
       if (Math.abs(x) > 2000 || Math.abs(z) > 2000) return false;
-      const p = this.create(type, { x, y: 0, z }, rot);
+      if (W.isWater?.(x, z)) return false;
+      const p = this.create(type, { x, y: hasGround ? W.groundHeightAt(x, z) : 0, z }, rot);
       if (!p) return false;
       mark(x, z, r);
       want[type]--;
-      this.groundSnapPending.push(p);
+      if (!hasGround) this.groundSnapPending.push(p);
       return true;
     };
+    // 0) explicit spots from the World (rotationY: object +z faces the road / travel direction;
+    //    our car & lamp models point along local +x, hence -PI/2)
+    const pick = (arr, n) => {
+      const sorted = arr.filter((s) => s && s.position).sort((a, b) => a.position.distanceToSquared?.(spawn) - b.position.distanceToSquared?.(spawn));
+      const pool = sorted.slice(0, Math.max(n * 4, 40));
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(rnd() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      return pool;
+    };
+    const rnd = mulberry(1234);
+    if (Array.isArray(W.parkingSpots)) for (const s of pick(W.parkingSpots, want.car)) place('car', s.position.x, s.position.z, (s.rotationY ?? 0) - Math.PI / 2, 3);
+    if (Array.isArray(W.lampSpots)) for (const s of pick(W.lampSpots, want.lamp)) place(rnd() < 0.15 ? 'tlight' : 'lamp', s.position.x, s.position.z, (s.rotationY ?? 0) - Math.PI / 2, 1);
+    if (Array.isArray(W.sidewalkPoints)) {
+      const pts = pick(W.sidewalkPoints.map((p) => ({ position: p })), 80);
+      const types = ['hydrant', 'bench', 'dumpster', 'crate', 'bench', 'hydrant'];
+      let n = 0;
+      for (const s of pts) place(types[n++ % types.length], s.position.x, s.position.z, rnd() * Math.PI * 2, 1);
+    }
 
     // 1) roads: parked cars along both curbs
     const roads = parseRoads(this.game.world.roads);
-    const rnd = mulberry(1234);
     for (const r of roads) {
       const dx = r.b.x - r.a.x,
         dz = r.b.z - r.a.z;
@@ -385,7 +407,7 @@ export class PropSystem {
     if (p.fixed && power > p.def.snap) this.snap(p, dir, power * 8);
     p.hp -= power;
     if (p.type === 'car') {
-      if ((kind === 'fire' || kind === 'explosive' || kind === 'energy') && !p.burning && !p.wrecked && power > 60) {
+      if ((kind === 'fire' || kind === 'explosive' || kind === 'energy' || info.ignite) && !p.burning && !p.wrecked && power > 60) {
         p.burning = 3 + Math.random() * 4;
         this.burning.add(p);
       }

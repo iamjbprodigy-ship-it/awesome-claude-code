@@ -67,8 +67,8 @@ const lerpC = (out, a, b, t) => out.copy(a).lerp(b, t);
 const C = (h) => new THREE.Color(h);
 const PAL = {
   zenithNight: C(0x03060f), zenithTwilight: C(0x26345e), zenithDay: C(0x2a68bd),
-  horizonNight: C(0x0b1324), horizonDay: C(0xb9d2ea), horizonSunset: C(0xf29a5c),
-  fogNight: C(0x0a1120), fogDay: C(0xaec6dc), fogSunset: C(0xd99a78),
+  horizonNight: C(0x0b1324), horizonDay: C(0xa9c6e4), horizonSunset: C(0xf29a5c),
+  fogNight: C(0x0a1120), fogDay: C(0x9fbcd8), fogSunset: C(0xd99a78),
   sunLow: C(0xff9450), sunHigh: C(0xfff3e2), moon: C(0x8ea6e8),
   hemiSkyDay: C(0xd6e8ff), hemiSkyNight: C(0x4a5a8a), hemiGroundDay: C(0x5b544a), hemiGroundNight: C(0x1a1a22),
   ground: C(0x4b4842), glow: C(0xff8a3c),
@@ -139,8 +139,8 @@ export class SkySystem {
       this.sun.shadow.bias = -0.0004;
       this.sun.shadow.normalBias = 0.04;
     }
-    this.fogNear = 120;
-    this.fogFar = q === 'high' ? 1500 : q === 'medium' ? 1250 : 1000;
+    this.fogNear = 180;
+    this.fogFar = q === 'high' ? 1900 : q === 'medium' ? 1700 : 1500;
 
     this.sunDir = new THREE.Vector3();
     this.lightDir = new THREE.Vector3();

@@ -163,6 +163,7 @@ export class Flight {
     g.audio.play('smash', { position: at, volume: 1 });
     // armour takes a little of it
     h.takeDamage?.(lostSpeed * 1.5, { kind: 'impact', self: true });
+    if (lostSpeed > 60) g.hitStop?.(0.08, 0.05);
     this.ramCooldown = 0.25;
   }
 

@@ -57,6 +57,7 @@ export class Unibeam {
     if (wasCharging) {
       g.fx.flash(model.chestWorld(_o), 0x9ff6ff, 80, 30, 0.3);
       g.fx.shake(0.6, 0.25);
+      g.hitStop?.(0.06, 0.1);
       g.audio.play('sonic_boom', { position: _o, volume: 0.6, pitch: 1.8 });
       try {
         this.loop = g.audio.loop('beam', { volume: 1, pitch: 0.7 });

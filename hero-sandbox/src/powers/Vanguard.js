@@ -304,6 +304,7 @@ export class Vanguard extends PowerSet {
     else if (!h.flying && this.flight.engaged) this.flight.disengage();
     this.flight.brake = this.unibeam.firing ? 0.85 : this.shield.active ? 0.4 : 0;
     h.speedMultiplier = this.unibeam.active ? 0.12 : this.shield.active ? 0.5 : 1;
+    h.faceAim = this.unibeam.active || this.hudRecoil > 0 || input.down('a1') || input.down('a2');
     if (!this.flight.engaged) {
       const rig = g.cameraRig;
       rig.distance += (this.flight.baseDistance - rig.distance) * (1 - Math.exp(-dt * 2));
@@ -413,6 +414,7 @@ export class Vanguard extends PowerSet {
     this.model?.dispose();
     h.speedMultiplier = 1;
     h.invulnerable = false;
+    h.faceAim = false;
     if (h.moveOverride) h.moveOverride = null;
   }
 }

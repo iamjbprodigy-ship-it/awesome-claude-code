@@ -80,11 +80,11 @@ export class Game {
   }
 
   /** Spawn (or swap to) the hero with the given power set id. */
-  selectHero(id) {
+  selectHero(id, opts = {}) {
     const Cls = POWER_SETS.find((p) => p.id === id) ?? POWER_SETS[0];
     let pos = null;
     if (this.hero) {
-      pos = this.hero.position.clone();
+      pos = opts.atSpawn ? null : this.hero.position.clone();
       this.hero.dispose();
     }
     this.timeScale = 1;
@@ -164,13 +164,15 @@ export class Game {
   // ---------------------------------------------------------------------------
 
   start() {
-    this.clock = new THREE.Clock();
+    this._last = performance.now();
     this.fpsAvg = 60;
     this.renderer.setAnimationLoop(() => this.frame());
   }
 
   frame() {
-    const dt = Math.min(this.clock.getDelta(), 1 / 20);
+    const now = performance.now();
+    const dt = Math.min((now - this._last) / 1000, 1 / 20);
+    this._last = now;
     this.fpsAvg += (1 / Math.max(dt, 1e-4) - this.fpsAvg) * 0.05;
     this.input.update();
     if (this.input.pressed('pause')) this.ui.togglePause?.();

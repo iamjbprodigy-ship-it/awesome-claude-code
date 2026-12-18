@@ -233,8 +233,9 @@ export function buildLayout(quality = 'high', seed = 20251218) {
       }
     } else if (d === 'midtown' || d === 'waterfront') {
       const wf = d === 'waterfront';
-      for (const [a0, a1, b0, b1] of subdivide(lx0, lx1, lz0, lz1, 38)) {
-        if (rng.chance(0.08)) continue;
+      const subs = !wf && rng.chance(0.4) ? subdivideXZ(lx0, lx1, lz0, lz1, ...(rng.chance(0.5) ? [2, 1] : [1, 2])) : subdivide(lx0, lx1, lz0, lz1, 38);
+      for (const [a0, a1, b0, b1] of subs) {
+        if (rng.chance(0.1)) continue;
         const g = rng.range(2.5, 6);
         const h = wf ? rng.range(30, 85) : rng.range(18, 66);
         const style = wf ? styleMix([['glass', 0.55], ['concrete', 0.45]]) : styleMix([['concrete', 0.45], ['glass', 0.25], ['brick', 0.3]]);

@@ -196,8 +196,7 @@ export class Volt extends PowerSet {
       this.game.timeScale = 1 + (FOCUS_SCALE - 1) * this.focusLevel;
       this._tsOwned = true;
     } else if (this._tsOwned) {
-      this.game.timeScale = 1;
-      this._tsOwned = false;
+      this._restoreTime();
     }
     this.fx?.overlay?.set(this.focusLevel);
 
@@ -414,6 +413,11 @@ export class Volt extends PowerSet {
     const tz = V.center.z + Math.sin(V.phi) * r;
     this.vel.x = (tx - pos.x) / dt;
     this.vel.z = (tz - pos.z) / dt;
+    const hs = Math.hypot(this.vel.x, this.vel.z);
+    if (hs > 150) {
+      this.vel.x *= 150 / hs;
+      this.vel.z *= 150 / hs;
+    }
     this.vel.y += GRAVITY * 2.2 * dt;
     if (this.hero.grounded && this.vel.y < 0) this.vel.y = 0;
   }
@@ -440,19 +444,15 @@ export class Volt extends PowerSet {
       _chunk.copy(_w).divideScalar(steps);
       const hLen = Math.hypot(_chunk.x, _chunk.z);
       for (let i = 0; i < steps - 1; i++) {
-        hero.cc.computeColliderMovement(hero.collider, _chunk, undefined, filter);
-        const m = hero.cc.computedMovement();
         const t = hero.body.translation();
         _p.set(t.x, t.y, t.z);
-        _q.set(t.x + m.x, t.y + m.y, t.z + m.z);
-        hero.body.setTranslation(_q, false);
-        game.physics.world.propagateModifiedBodyPositionsToColliders?.();
+        const moved = this._ccStep(_chunk, filter, hLen, _q);
         if (speed > GHOST_SPEED) this._plough(_p, _q, speed);
-        if (hLen > 0.05 && Math.hypot(m.x, m.z) < hLen * 0.5) {
+        if (hLen > 0.05 && moved < hLen * 0.5) {
           blocked = true;
           break;
         }
-        if (_chunk.y < -0.01 && m.y > _chunk.y * 0.5 && hero.cc.computedGrounded()) {
+        if (_chunk.y < -0.01 && _q.y - _p.y > _chunk.y * 0.5 && hero.cc.computedGrounded()) {
           // landed mid-frame: stop falling for the remaining sub-steps
           _chunk.y = 0;
           if (this.vel.y < 0) this.vel.y = 0;
@@ -465,8 +465,9 @@ export class Volt extends PowerSet {
     }
 
     if (blocked) {
+      this.blockCount = (this.blockCount ?? 0) + 1;
       // slammed into a static obstacle we couldn't wall-run: lose the momentum
-      if (speed > 40) {
+      if (speed > 40 && this.mode !== 'vortex') {
         game.fx?.shake(Math.min(speed / 150, 0.8), 0.25);
         game.fx?.burst(_p.copy(hero.position).setY(hero.position.y + 1), { count: 20, color: VOLT_ENERGY, speed: 10, life: 0.4, size: 0.35 });
         game.damage(_p.clone(), 3, (80 * speed * speed) / 4000, { kind: 'impact', fromHero: true, impulse: 0 });
@@ -479,6 +480,42 @@ export class Volt extends PowerSet {
     // Hero.update integrates this last sub-step; postAnimate restores the true velocity afterwards
     hero.velocity.copy(_chunk).divideScalar(dt);
     this._chunkNonZero = Math.abs(_chunk.x) + Math.abs(_chunk.z) > 1e-6;
+  }
+
+  /**
+   * One controller sub-step. If a low obstacle (curb, planter, step < 0.8 m) stops us horizontally,
+   * hop it: retry the step from 0.8 m higher (snap-to-ground/gravity bring us back down).
+   * Writes the new body centre to `out`, returns horizontal distance moved.
+   */
+  _ccStep(chunk, filter, hLen, out) {
+    const hero = this.hero;
+    const world = this.game.physics.world;
+    const t = hero.body.translation();
+    hero.cc.computeColliderMovement(hero.collider, chunk, undefined, filter);
+    let m = hero.cc.computedMovement();
+    let mx = m.x, my = m.y, mz = m.z;
+    let moved = Math.hypot(mx, mz);
+    if (hLen > 0.05 && moved < hLen * 0.5) {
+      hero.cc.computeColliderMovement(hero.collider, { x: 0, y: 0.8, z: 0 }, undefined, filter);
+      const up = hero.cc.computedMovement().y;
+      if (up > 0.3) {
+        hero.body.setTranslation({ x: t.x, y: t.y + up, z: t.z }, false);
+        world.propagateModifiedBodyPositionsToColliders?.();
+        hero.cc.computeColliderMovement(hero.collider, { x: chunk.x, y: 0, z: chunk.z }, undefined, filter);
+        m = hero.cc.computedMovement();
+        const moved2 = Math.hypot(m.x, m.z);
+        if (moved2 > moved + 0.05) {
+          mx = m.x;
+          my = up + m.y;
+          mz = m.z;
+          moved = moved2;
+        }
+      }
+    }
+    out.set(t.x + mx, t.y + my, t.z + mz);
+    hero.body.setTranslation(out, false);
+    world.propagateModifiedBodyPositionsToColliders?.();
+    return moved;
   }
 
   _skidFx(speed) {
@@ -714,6 +751,7 @@ export class Volt extends PowerSet {
       game.fx?.burst(at, { count: last ? 30 : 6, color: last ? 0xffffff : VOLT_ENERGY, speed: last ? 16 : 9, life: 0.3, size: last ? 0.45 : 0.28 });
       if (F.hits % 3 === 0 || last) game.fx?.flash(at, VOLT_ENERGY, last ? 40 : 12, 12, 0.12);
       if (last) {
+        if (!this.focusing) game.hitStop?.(0.06, 0.05);
         game.fx?.shockwave(at, 5, VOLT_ENERGY, 0.35);
         game.fx?.shake(0.35, 0.2);
       }
@@ -778,12 +816,20 @@ export class Volt extends PowerSet {
     }
   }
 
+  /** Give timeScale back: 1, and make sure a hit-stop started during focus doesn't restore the slow value. */
+  _restoreTime() {
+    const game = this.game;
+    this._tsOwned = false;
+    if (game._hitStopActive) game._hitStopPrev = 1;
+    else game.timeScale = 1;
+  }
+
   _endFocus(immediate) {
     if (this.focusing) this._sound('whoosh', { volume: 0.5, pitch: 1.6 });
     this.focusing = false;
     if (immediate) {
       this.focusLevel = 0;
-      this._tsOwned = false;
+      this._restoreTime();
       this.game.timeScale = 1;
       this.fx?.overlay?.set(0);
     }
@@ -1063,7 +1109,7 @@ export class Volt extends PowerSet {
   dispose() {
     this.focusing = false;
     this.focusLevel = 0;
-    this._tsOwned = false;
+    this._restoreTime();
     this.game.timeScale = 1;
     this.vortex = null;
     this.flurry = null;

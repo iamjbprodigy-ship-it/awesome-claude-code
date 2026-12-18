@@ -248,7 +248,7 @@ export class VanguardModel extends HeroModel {
       f.group.visible = on;
       if (on) {
         const flick = 0.85 + Math.random() * 0.3;
-        f.group.scale.set(0.8 + k * 0.5, f.len * k * flick, 0.8 + k * 0.5);
+        f.group.scale.set(0.8 + k * 0.4, f.len * Math.min(k, 1.15) * flick, 0.8 + k * 0.4);
       }
     };
     for (const f of this.flames.boots) fl(f, v.thrust);

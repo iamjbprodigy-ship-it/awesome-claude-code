@@ -248,9 +248,21 @@ export class UI {
   }
 
   _registerSW() {
-    if (!import.meta.env.PROD || !('serviceWorker' in navigator) || location.protocol === 'file:') return;
-    const reg = () => navigator.serviceWorker.register('./sw.js').catch(() => {});
-    if (document.readyState === 'complete') reg();
-    else addEventListener('load', reg, { once: true });
+    // Optional: offline play when hosted normally. Sandboxed iframes (e.g. artifact hosts) refuse SWs — the game
+    // never depends on it, so every failure is swallowed.
+    try {
+      if (!import.meta.env.PROD || !('serviceWorker' in navigator) || location.protocol === 'file:' || window.top !== window) return;
+      const reg = () => {
+        try {
+          navigator.serviceWorker.register('./sw.js').catch(() => {});
+        } catch {
+          /* refused */
+        }
+      };
+      if (document.readyState === 'complete') reg();
+      else addEventListener('load', reg, { once: true });
+    } catch {
+      /* cross-origin top access or SW access denied */
+    }
   }
 }

@@ -73,7 +73,7 @@ class Enemy {
     const { body, collider } = createCapsule(game, pos.x, pos.y, pos.z, st.halfHeight, st.radius, this.userData, st.mass, type === 'thug' ? 3000 : 1e9);
     this.body = body;
     this.collider = collider;
-    this.position = new THREE.Vector3(); // chest (target point)
+    this.position = new THREE.Vector3(pos.x, pos.y + this.capsuleCenter * 1.3, pos.z); // chest (target point)
     const self = this;
     this.target = {
       position: this.position,
@@ -915,7 +915,9 @@ export class Enemies {
       const step = e.acc;
       e.acc = 0;
       if (e.grabbed) this.mgr.updateHeld(e);
-      if (!e.pendingRemove) e.update(step);
+      let k = 1;
+      if (e.alive && (e.frozen > 0 || e.slowT > 0 || e.burnT > 0)) k = this.mgr.statusTick(e, step);
+      if (!e.pendingRemove && k > 0) e.update(step * k);
       if (e.pendingRemove) {
         e._doRemove();
         removed = true;

@@ -115,6 +115,12 @@ export class HUD {
       if (this.c.xl !== xm.label) { this.c.xl = xm.label; this.xm.label.textContent = xm.label ?? ''; }
       if (this.c.xc !== xm.color) { this.c.xc = xm.color; this.xm.fill.style.background = xm.color ?? '#ff5a1f'; }
       this._setFill(this.xm, 'xm', (xm.value ?? 0) / (xm.max || 1));
+      const rdy = !!xm.ready;
+      if (this.c.xr !== rdy) {
+        this.c.xr = rdy;
+        this.xm.el.classList.toggle('ready', rdy);
+        if (rdy) this.ui.haptic(25);
+      }
     }
 
     // speed — hero runs in real time, so this is "felt" speed
