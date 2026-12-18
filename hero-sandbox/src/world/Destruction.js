@@ -119,8 +119,7 @@ export class Destruction {
     if (b.state !== 'intact') return;
     b.state = 'damaged';
     b.meshDirty = true;
-    b.rebuildMesh(this.game.time); // build own mesh before hiding the merged copy (no flicker)
-    this._hideIntact(b);
+    b.needHide = true; // merged copy stays visible until the own mesh is built in update() (no flicker)
     this.damaged.add(b);
   }
 
@@ -164,6 +163,7 @@ export class Destruction {
     this._lastCellsDestroyed = destroyedTotal;
     this.props.damage(info, k);
     this._damageDebris(info, k);
+    this._updateStats();
     // structural integrity immediately for big hits so ripped-out chunks exist right after this call
     if (destroyedTotal) for (const b of this.damaged) if (b.collidersDirty) b.rebuildColliders();
   }
@@ -329,7 +329,10 @@ export class Destruction {
   }
 
   _splitSmall(d) {
-    if (this.debris.ensure(2) < 2) return;
+    d.keep = true;
+    const ok = this.debris.ensure(2) >= 2;
+    d.keep = false;
+    if (!ok || d.removed) return;
     const body = d.entry.body;
     const t = body.translation(),
       r = body.rotation(),
@@ -650,7 +653,52 @@ export class Destruction {
     };
     for (const p of this.props.list) test(p, p.fixed ? p.basePos : p.entry.body.translation());
     for (const d of this.debris.live) test(d, d.entry.body.translation());
+    // thugs / robots from the NPC system compete on distance
+    let npcItem = null;
+    try {
+      npcItem = this.game.npcs?.findGrabbable?.(pos, radius) ?? null;
+    } catch {
+      npcItem = null;
+    }
+    if (npcItem?.npc) {
+      const e = npcItem.npc;
+      const t = e.ragdoll && e.body ? e.body.translation() : (e.position ?? e.body?.translation());
+      const d = t ? Math.hypot(t.x - pos.x, t.y - pos.y, t.z - pos.z) : Infinity;
+      if (d <= bd) return npcItem;
+    }
     return best ? this._item(best) : null;
+  }
+
+  _npcHandle(item) {
+    const e = item.npc;
+    if (e._destrHandle && e.grabbed) return e._destrHandle;
+    const ok = this.game.npcs?.grab?.(item);
+    if (ok === false) return null;
+    const self = this;
+    const h = {
+      item,
+      npc: e,
+      position: new THREE.Vector3(),
+      quaternion: new THREE.Quaternion(),
+      velocity: new THREE.Vector3(),
+      _t: this.game.time,
+      setTransform(pos, quat) {
+        const now = self.game.time;
+        const dt = now - this._t;
+        if (dt > 1e-4 && e.holdPosition) {
+          this.velocity.copy(pos).sub(this.position).divideScalar(dt);
+          this._t = now;
+        }
+        this.position.copy(pos);
+        if (quat) this.quaternion.copy(quat);
+        e.holdPosition = (e.holdPosition ?? new THREE.Vector3()).copy(pos);
+      },
+      release(vel) {
+        self.release(item, vel);
+      },
+    };
+    e._destrHandle = h;
+    return h;
   }
 
   _target(item) {
@@ -659,6 +707,7 @@ export class Destruction {
 
   /** Lift: body becomes kinematic. Returns handle { setTransform(pos, quat), position, quaternion, velocity, release(vel) }. */
   grab(item) {
+    if (item?.npc) return this._npcHandle(item);
     const o = this._target(item);
     if (!o || o.removed) return null;
     if (o.grabHandle && o.grabbed) return o.grabHandle;
@@ -712,6 +761,10 @@ export class Destruction {
 
   /** Move a grabbed item (Paragon-style API). Grabs it first if needed. */
   holdAt(item, pos, quat) {
+    if (item?.npc) {
+      this._npcHandle(item)?.setTransform(pos, quat);
+      return;
+    }
     const o = this._target(item);
     if (!o || o.removed) return;
     const h = o.grabbed && o.grabHandle ? o.grabHandle : this.grab(item);
@@ -720,6 +773,14 @@ export class Destruction {
 
   /** Throw / drop: back to dynamic with velocity; fast throws get CCD and become projectiles. */
   release(item, velocity) {
+    if (item?.npc) {
+      const e = item.npc;
+      const v = velocity ?? e._destrHandle?.velocity;
+      e.holdPosition = null;
+      e._destrHandle = null;
+      this.game.npcs?.release?.(item, v);
+      return;
+    }
     const o = this._target(item);
     if (!o || o.removed || !o.grabbed) return;
     const R = this.game.R;
@@ -792,6 +853,7 @@ export class Destruction {
     }
 
     // damaged buildings: integrity -> colliders -> mesh
+    let rebuilds = 0;
     for (const b of this.damaged) {
       if (b.integrityDirty && now - b.lastIntegrity > 0.15) {
         b.integrityDirty = false;
@@ -805,7 +867,14 @@ export class Destruction {
         b.iceExpire = 0;
         b.meshDirty = true;
       }
-      if (b.meshDirty && now - b.lastRebuild > 0.06) b.rebuildMesh(now);
+      if (b.meshDirty && now - b.lastRebuild > 0.06 && (rebuilds < 2 || b.needHide)) {
+        rebuilds++;
+        b.rebuildMesh(now);
+        if (b.needHide) {
+          b.needHide = false;
+          this._hideIntact(b);
+        }
+      }
       if (b.alive <= 0 && !b.disposed) {
         b.disposed = true;
         b.dispose();

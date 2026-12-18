@@ -47,7 +47,7 @@ export class DebrisSystem {
     // victims: sleeping first, then oldest; never grabbed / in-flight thrown / brand new
     const now = this.game.time;
     const score = (d) => (d.entry.body.isSleeping() ? 1e6 : 0) + (now - d.born);
-    const cands = this.live.filter((d) => !d.grabbed && !(d.projectile && d.projectile.until > now) && now - d.born > 0.4);
+    const cands = this.live.filter((d) => !d.grabbed && !d.keep && !(d.projectile && d.projectile.until > now) && (now - d.born > 0.4 || (big && !d.big)));
     cands.sort((a, b) => score(b) - score(a));
     for (const d of cands) {
       if (needTotal <= 0 && needBig <= 0) break;

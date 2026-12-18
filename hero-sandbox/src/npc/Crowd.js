@@ -11,7 +11,7 @@ import { createCapsule, toRagdoll, toKinematic } from './bodies.js';
  */
 const BUDGET = { low: 25, medium: 50, high: 90 };
 const RESERVE = 6;
-const SPAWN_MIN = 35;
+const SPAWN_MIN = 28;
 const SPAWN_MAX = 135;
 const DESPAWN = 155;
 const NEAR = 60;
@@ -161,7 +161,7 @@ export class Crowd {
 
   /** Spawn one civilian in the ring around focus. */
   _spawn(c, fx, fz, initial) {
-    if (!this.nav.randomWalkPoint(fx, fz, initial ? 6 : SPAWN_MIN, SPAWN_MAX, _v)) return false;
+    if (!this.nav.randomWalkPoint(fx, fz, initial ? 6 : SPAWN_MIN, initial ? 100 : SPAWN_MAX, _v)) return false;
     this._activate(c, _v.x, _v.y, _v.z);
     return true;
   }

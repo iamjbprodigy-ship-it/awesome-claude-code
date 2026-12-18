@@ -271,6 +271,76 @@ export const ONE_SHOTS = {
     return len + 0.6;
   },
 
+  // ------------------------------------------------------------ footsteps (k = weight: 1 human .. 3 giant)
+  /** shared heel thump; heavier = lower and longer */
+  _thump(ctx, out, t, p, k, vol) {
+    const f = 120 / Math.sqrt(k);
+    const o = osc(ctx, 'sine', f * p, t, 0.12 + 0.06 * k);
+    o.frequency.exponentialRampToValueAtTime(Math.max(25, f * 0.45 * p), t + 0.08 + 0.05 * k);
+    chain(o, envGain(ctx, t, vol, 0.002, 0.08 + 0.06 * k), out);
+  },
+  step_ground(ctx, out, t, p, k, N) {
+    ONE_SHOTS._thump(ctx, out, t, p, k, 0.5);
+    const s = noise(ctx, N, 'pink', t, 0.08);
+    chain(s, filt(ctx, 'bandpass', rand(900, 1300) * p, 1.2), envGain(ctx, t, 0.35, 0.002, 0.05), out);
+    return 0.2 + 0.06 * k;
+  },
+  step_road(ctx, out, t, p, k, N) {
+    ONE_SHOTS._thump(ctx, out, t, p, k, 0.45);
+    const s = noise(ctx, N, 'white', t, 0.06);
+    chain(s, filt(ctx, 'bandpass', rand(1800, 2600) * p, 2.5), envGain(ctx, t, 0.3, 0.001, 0.035), out);
+    return 0.2 + 0.06 * k;
+  },
+  step_grass(ctx, out, t, p, k, N) {
+    ONE_SHOTS._thump(ctx, out, t, p, k, 0.3);
+    const s = noise(ctx, N, 'white', t, 0.14);
+    chain(s, filt(ctx, 'highpass', 2500 * p), envGain(ctx, t, 0.16, 0.01, 0.1), out);
+    return 0.22;
+  },
+  step_roof(ctx, out, t, p, k, N) {
+    // gravel roof: thump + a few crunchy grains
+    ONE_SHOTS._thump(ctx, out, t, p, k, 0.4);
+    ONE_SHOTS._grains(ctx, out, t, p * 1.6, 4 + Math.round(k), 0.06, N, 0.22);
+    return 0.25;
+  },
+  step_debris(ctx, out, t, p, k, N) {
+    ONE_SHOTS._thump(ctx, out, t, p, k, 0.45);
+    ONE_SHOTS._grains(ctx, out, t, p, 6 + Math.round(2 * k), 0.12, N, 0.3);
+    const c = osc(ctx, 'triangle', rand(1400, 2400) * p, t + 0.02, 0.1);
+    chain(c, envGain(ctx, t + 0.02, 0.06, 0.001, 0.08), out);
+    return 0.3;
+  },
+  step_metal(ctx, out, t, p, k, N) {
+    ONE_SHOTS._thump(ctx, out, t, p, k, 0.4);
+    [1, 2.76, 5.4].forEach((m, i) => {
+      const o = osc(ctx, 'sine', 420 * m * p * rand(0.97, 1.03), t, 0.4);
+      chain(o, envGain(ctx, t, 0.12 / (i + 1), 0.001, 0.3 / (i + 1)), out);
+    });
+    return 0.45;
+  },
+  step_water(ctx, out, t, p, k, N) {
+    const len = 0.18 + 0.08 * k;
+    const s = noise(ctx, N, 'white', t, len);
+    const bp = filt(ctx, 'bandpass', 700 * p, 1.4);
+    bp.frequency.exponentialRampToValueAtTime(2600 * p, t + len * 0.6);
+    chain(s, bp, envGain(ctx, t, 0.45, 0.006, len), out);
+    const b = osc(ctx, 'sine', rand(500, 800) * p, t + 0.03, 0.08);
+    b.frequency.exponentialRampToValueAtTime(1400 * p, t + 0.09);
+    chain(b, envGain(ctx, t + 0.03, 0.08, 0.002, 0.05), out);
+    return len + 0.05;
+  },
+  /** giant footfall: sub thud + rumble + grit (k ~2..4) */
+  step_heavy(ctx, out, t, p, k, N) {
+    const len = 0.35 + 0.1 * k;
+    const sub = osc(ctx, 'sine', 55 * p, t, len);
+    sub.frequency.exponentialRampToValueAtTime(26, t + len);
+    chain(sub, envGain(ctx, t, 0.9, 0.003, len), out);
+    const r = noise(ctx, N, 'brown', t, len);
+    chain(r, filt(ctx, 'lowpass', 320 * p), envGain(ctx, t, 0.7, 0.004, len * 0.8), out);
+    ONE_SHOTS._grains(ctx, out, t + 0.03, p * 0.8, 3 + Math.round(k), 0.25, N, 0.14);
+    return len + 0.3;
+  },
+
   ui_click(ctx, out, t, p) {
     const o = osc(ctx, 'square', 1700 * p, t, 0.04);
     o.frequency.exponentialRampToValueAtTime(900 * p, t + 0.03);
@@ -433,6 +503,9 @@ export const REACH = {
   punch: 60, smash: 250, explosion: 900, crumble: 700, glass: 120, whoosh: 60, sonic_boom: 2500, zap: 120,
   missile: 250, repulsor: 200, roar: 600, land_heavy: 400, beam: 200, freeze: 100, thruster: 300, wind: 60,
   ui_click: Infinity, ui_select: Infinity,
+  step_ground: 35, step_road: 35, step_grass: 30, step_roof: 35, step_debris: 45, step_metal: 50, step_water: 45, step_heavy: 160,
 };
+/** Sounds that should be occlusion-tested (loud enough that a wall in the way matters). */
+export const LOUD = new Set(['explosion', 'sonic_boom', 'crumble', 'smash', 'land_heavy', 'roar', 'missile', 'repulsor', 'zap', 'step_heavy']);
 /** Sounds loud enough that the speed-of-sound delay is worth simulating. */
 export const DELAYED = new Set(['explosion', 'sonic_boom', 'crumble', 'smash', 'land_heavy', 'roar']);

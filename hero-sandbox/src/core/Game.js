@@ -109,14 +109,14 @@ export class Game {
    * @param {THREE.Vector3} center
    * @param {number} radius   meters
    * @param {number} power    damage at center (100 = a strong human punch... 5000 = tank shell, 50000 = city-block smash)
-   * @param {object} opts     { kind: 'blunt'|'impact'|'fire'|'ice'|'energy'|'explosive'|'electric', fromHero?: bool,
+   * @param {object} opts     { kind: 'blunt'|'impact'|'fire'|'ice'|'energy'|'explosive'|'electric', fromHero?: bool, noHeroDamage?: bool,
    *                            direction?: Vector3, impulse?: number (physics push, N·s), noFx?: bool }
    */
   damage(center, radius, power, opts = {}) {
     const info = { center, radius, power, ...opts };
     this.destruction.damageSphere(info);
     this.npcs.damageSphere(info);
-    if (!opts.fromHero && this.hero) {
+    if (!opts.fromHero && !opts.noHeroDamage && this.hero) {
       const d = this.hero.position.distanceTo(center);
       if (d < radius) this.hero.takeDamage(power * (1 - d / radius), { ...opts, direction: this.hero.position.clone().sub(center).normalize() });
     }

@@ -237,7 +237,7 @@ export class CityNav {
     const w = this.walk;
     for (let tries = 0; tries < 16; tries++) {
       const a = Math.random() * Math.PI * 2;
-      const r = minR + Math.random() * (maxR - minR);
+      const r = minR + Math.random() ** 1.6 * (maxR - minR); // bias toward the near ring
       const l = this.grid.get(this._cellKey(Math.floor((cx + Math.cos(a) * r) / CELL), Math.floor((cz + Math.sin(a) * r) / CELL)));
       if (!l) continue;
       const i = l[(Math.random() * l.length) | 0];

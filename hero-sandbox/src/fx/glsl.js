@@ -12,13 +12,18 @@ export function premulBlend(mat) {
   return mat;
 }
 
-export const FOG_VERT_PARS = `#ifdef USE_FOG
+export const FOG_VERT_PARS = `
+#ifdef USE_FOG
 varying float vFogDepth;
-#endif`;
-export const FOG_VERT = `#ifdef USE_FOG
+#endif
+`;
+export const FOG_VERT = `
+#ifdef USE_FOG
 vFogDepth = -mvPos.z;
-#endif`;
-export const FOG_FRAG_PARS = `#ifdef USE_FOG
+#endif
+`;
+export const FOG_FRAG_PARS = `
+#ifdef USE_FOG
 uniform vec3 fogColor; varying float vFogDepth;
 #ifdef FOG_EXP2
 uniform float fogDensity;
