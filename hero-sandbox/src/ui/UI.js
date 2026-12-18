@@ -16,7 +16,7 @@ import { SelectScreen, PauseMenu, DeathScreen } from './screens.js';
  *   ui.toast(text, { big?, color?, duration? ms })                   transient message; big = comic "KABOOM" style
  *   ui.haptic(ms | pattern)           navigator.vibrate if enabled in settings
  *   ui.openSelect() / ui.closeSelect()
- *   ui.settings                       { quality, sensitivity, invertY, volume, haptics, showFps, lastHero }
+ *   ui.settings                       { quality, sensitivity, invertY, volume, musicVolume, aimAssist, haptics, showFps, lastHero }
  *   ui.isTouch                        touch controls are shown
  *
  * DOM hooks used by tests: cards have [data-hero], the select screen has [data-hide-on-start],
@@ -52,10 +52,7 @@ export class UI {
     this.death = new DeathScreen(this);
     this.root.appendChild(this.death.root);
 
-    // invert-Y applies to touch and mouse: wrap the input setter once
-    const input = g.input;
-    const addLook = input.addLook.bind(input);
-    input.addLook = (dx, dy) => addLook(dx, this.settings.invertY ? -dy : dy);
+    // invert-Y (touch + mouse) is applied by the camera rig via rig.invertY (see applySettings)
     this._baseSens = { touch: g.cameraRig?.touchSensitivity ?? 0.006, mouse: g.cameraRig?.sensitivity ?? 0.0035 };
     this.applySettings();
 
@@ -155,10 +152,10 @@ export class UI {
   respawn() {
     const g = this.game;
     const id = g.hero?.powerSet.constructor.id ?? this.settings.lastHero;
-    // respawn at the city spawn point rather than where we fell (selectHero keeps the old hero's position)
-    if (g.hero && g.world?.spawnPoint) g.hero.position.copy(g.world.spawnPoint);
     this.death.show(false);
-    g.selectHero(id);
+    // fresh hero at the city spawn point (not where we fell)
+    const hero = g.selectHero(id, { atSpawn: true });
+    if (hero?.teleport && g.world?.spawnPoint) hero.teleport(g.world.spawnPoint);
   }
 
   // ------------------------------------------------------------ public helpers
@@ -190,7 +187,12 @@ export class UI {
       rig.touchSensitivity = this._baseSens.touch * s.sensitivity;
       rig.sensitivity = this._baseSens.mouse * s.sensitivity;
     }
+    if (rig) {
+      rig.invertY = !!s.invertY;
+      rig.aimAssist = s.aimAssist !== false;
+    }
     this.game.audio?.setVolume?.(s.volume);
+    this.game.audio?.setMusicVolume?.(s.musicVolume ?? 0.6);
   }
   save() {
     saveSettings(this.settings);

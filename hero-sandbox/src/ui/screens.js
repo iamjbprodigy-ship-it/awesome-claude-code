@@ -134,7 +134,9 @@ export class PauseMenu {
 
     this.sens = this._slider(right, 'Look sensitivity', 0.3, 2.5, 0.05, s.sensitivity, (v) => { s.sensitivity = v; ui.applySettings(); });
     this.vol = this._slider(right, 'Sound volume', 0, 1, 0.01, s.volume, (v) => { s.volume = v; ui.applySettings(); });
+    this.mus = this._slider(right, 'Music volume', 0, 1, 0.01, s.musicVolume ?? 0.6, (v) => { s.musicVolume = v; ui.applySettings(); });
     this._switch(right, 'Invert look Y', 'invertY');
+    if (this.game.input?.isTouch) this._switch(right, 'Aim assist', 'aimAssist');
     this._switch(right, 'Haptics', 'haptics');
     this._switch(right, 'Show FPS', 'showFps');
   }
@@ -186,6 +188,7 @@ export class PauseMenu {
     for (const [lv, b] of Object.entries(this.qBtns)) b.classList.toggle('on', lv === this.game.quality);
     this.sens.value = this.ui.settings.sensitivity;
     this.vol.value = this.ui.settings.volume;
+    this.mus.value = this.ui.settings.musicVolume ?? 0.6;
     this.syncs?.forEach((f) => f());
   }
 }

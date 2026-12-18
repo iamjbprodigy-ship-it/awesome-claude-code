@@ -30,7 +30,8 @@ import { HeroModel } from './HeroModel.js';
  *   hero.walkPhase                  stride phase (radians); a `hero:footstep` event fires each foot plant
  *   Coyote time (0.12 s) + jump/ability input buffering (0.15 s) are built in.
  *   takeDamage while invulnerable still calls powerSet.onDamaged(amount, {...source, blocked: true}).
- * Extra events: hero:footstep {position, surface, speed, weight, foot} · hero:ultimate {index}
+ *   hero.teleport(pos)              instant move (feet position); emits hero:teleported {hero, position}
+ * Extra events: hero:footstep {position, surface, speed, weight, foot} · hero:ultimate {index} · hero:teleported
  */
 const COYOTE = 0.12;
 const BUFFER = 0.15;
@@ -121,6 +122,25 @@ export class Hero {
   /** Chest position in world space. */
   chest(out = new THREE.Vector3()) {
     return out.copy(this.position).setY(this.position.y + 1.3 * this.scale);
+  }
+
+  /**
+   * Move the hero instantly (respawn, mission warps). Sets the body translation now and for the next step,
+   * zeroes velocity and emits `hero:teleported {hero, position}` so powers can reset their own movement state.
+   */
+  teleport(pos) {
+    if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return;
+    const c = { x: pos.x, y: pos.y + this.halfHeight + this.radius + 0.05, z: pos.z };
+    this.body.setTranslation(c, true);
+    this.body.setNextKinematicTranslation(c);
+    this.game.physics.world.propagateModifiedBodyPositionsToColliders?.();
+    this.position.set(pos.x, pos.y + 0.05, pos.z);
+    this.velocity.set(0, 0, 0);
+    this.grounded = false;
+    this.airTime = 0;
+    this._lastGroundedT = -1;
+    this.model.group.position.copy(this.position);
+    this.game.events.emit('hero:teleported', { hero: this, position: this.position.clone() });
   }
 
   setFlying(v) {
@@ -354,11 +374,7 @@ export class Hero {
     }
     if (this.grounded) this._lastGroundedT = this._t;
     this.airTime = this.grounded ? 0 : this.airTime + dt;
-    if (this.position.y < -30) {
-      this.position.copy(this.game.world.spawnPoint);
-      this.body.setNextKinematicTranslation({ x: this.position.x, y: this.position.y + 2, z: this.position.z });
-      this.velocity.set(0, 0, 0);
-    }
+    if (this.position.y < -30) this.teleport(_o.copy(this.game.world.spawnPoint).setY(this.game.world.spawnPoint.y + 1));
 
     // facing & model
     const hv = Math.hypot(this.velocity.x, this.velocity.z);

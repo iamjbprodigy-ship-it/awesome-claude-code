@@ -2,10 +2,9 @@ import * as THREE from 'three';
 import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
-import { FXAAShader } from 'three/examples/jsm/shaders/FXAAShader.js';
 import { Bloom } from './Bloom.js';
 import { AutoExposure } from './AutoExposure.js';
-import { FS_VERT, COMPOSITE_FRAG } from './shaders.js';
+import { FS_VERT, COMPOSITE_FRAG, FXAA_LITE_FRAG } from './shaders.js';
 
 /**
  * Lean HDR render pipeline (Rendering agent).
@@ -39,9 +38,9 @@ export const DEFAULT_GRADE = {
   toneMapper: 'aces', // 'aces' | 'agx'
   exposure: 0, // EV bias on top of auto exposure
   autoExposure: true,
-  exposureKey: 0.2, // target average scene luminance (after exposure)
+  exposureKey: 0.16, // target average scene luminance (after exposure)
   minEV: -2.5,
-  maxEV: 2.0,
+  maxEV: 1.5,
   manualEV: 0.7, // used when autoExposure=false
   adaptSpeedUp: 1.1, // getting brighter (entering shade) — slower
   adaptSpeedDown: 2.4, // getting darker (into bright light) — faster
@@ -137,8 +136,8 @@ export class RenderPipeline {
       },
     });
     this.fxaa = new THREE.ShaderMaterial({
-      vertexShader: FXAAShader.vertexShader, fragmentShader: FXAAShader.fragmentShader,
-      uniforms: THREE.UniformsUtils.clone(FXAAShader.uniforms), depthTest: false, depthWrite: false, toneMapped: false,
+      vertexShader: FS_VERT, fragmentShader: FXAA_LITE_FRAG, depthTest: false, depthWrite: false, toneMapped: false,
+      uniforms: { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } },
     });
     this.quad = new FullScreenQuad(this.composite);
 
@@ -298,7 +297,7 @@ export class RenderPipeline {
     this.bloom.setSize(w, h);
     this.smaa?.setSize(w, h);
     this.gtao?.setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
-    this.fxaa.uniforms.resolution.value.set(1 / w, 1 / h);
+    this.fxaa.uniforms.uTexel.value.set(1 / w, 1 / h);
     this.composite.uniforms.uRes.value.set(w, h);
     this.stats.width = w; this.stats.height = h;
   }
@@ -448,7 +447,7 @@ export class RenderPipeline {
     if (this.aa === 'smaa' && this.smaa && !this._smaaBroken) {
       this.smaa.render(r, null, this.ldrRT);
     } else {
-      this.fxaa.uniforms.tDiffuse.value = this.ldrRT.texture;
+      this.fxaa.uniforms.tSrc.value = this.ldrRT.texture;
       this.quad.material = this.fxaa;
       r.setRenderTarget(null);
       this.quad.render(r);

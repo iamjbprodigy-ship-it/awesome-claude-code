@@ -243,3 +243,31 @@ uniform sampler2D tSrc;
 varying vec2 vUv;
 void main() { gl_FragColor = vec4(texture2D(tSrc, vUv).rgb, 1.0); }
 `;
+
+/** Cheap 9-tap FXAA (Lottes' classic console variant) — far cheaper than FXAA 3.11 quality on mobile. */
+export const FXAA_LITE_FRAG = /* glsl */ `
+uniform sampler2D tSrc;
+uniform vec2 uTexel;
+varying vec2 vUv;
+float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 tex(vec2 uv) { return texture2D(tSrc, uv).rgb; }
+void main() {
+  vec3 rgbM = tex(vUv);
+  float lNW = lum(tex(vUv + vec2(-0.5, -0.5) * uTexel));
+  float lNE = lum(tex(vUv + vec2(0.5, -0.5) * uTexel));
+  float lSW = lum(tex(vUv + vec2(-0.5, 0.5) * uTexel));
+  float lSE = lum(tex(vUv + vec2(0.5, 0.5) * uTexel));
+  float lM = lum(rgbM);
+  float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+  float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+  if (lMax - lMin < max(0.05, lMax * 0.125)) { gl_FragColor = vec4(rgbM, 1.0); return; }
+  vec2 dir = vec2(-((lNW + lNE) - (lSW + lSE)), (lNW + lSW) - (lNE + lSE));
+  float reduce = max((lNW + lNE + lSW + lSE) * 0.03125, 1.0 / 128.0);
+  float rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);
+  dir = clamp(dir * rcp, -8.0, 8.0) * uTexel;
+  vec3 rgbA = 0.5 * (tex(vUv - dir * (1.0 / 6.0)) + tex(vUv + dir * (1.0 / 6.0)));
+  vec3 rgbB = rgbA * 0.5 + 0.25 * (tex(vUv - dir * 0.5) + tex(vUv + dir * 0.5));
+  float lB = lum(rgbB);
+  gl_FragColor = vec4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0);
+}
+`;

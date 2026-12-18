@@ -227,8 +227,8 @@ export class TouchControls {
     this.pressFrame[name] = this.frame;
     this.pendingRelease.delete(name);
     const st = this._abilityFor(name);
-    if (name === 'a4' && st && st.cooldownLeft <= 0) this.ui.haptic([18, 30, 45]);
-    else if (name.startsWith('a')) this.ui.haptic(8);
+    // the ultimate's activation haptic fires from Hero when it actually triggers (incl. buffered presses)
+    if (name.startsWith('a') && !(name === 'a4' && st && st.cooldownLeft <= 0)) this.ui.haptic(8);
     if (name === 'fly' || name === 'jump') this.game.audio?.play('ui_click', { volume: 0.25 });
   }
 

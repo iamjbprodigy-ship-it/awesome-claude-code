@@ -89,6 +89,19 @@ export const CSS = /* css */ `
 .hs-cross::after { top: 50%; left: 0; right: 0; height: 2px; margin-top: -1px; clip-path: polygon(0 0,35% 0,35% 100%,0 100%,0 0,65% 0,100% 0,100% 100%,65% 100%); }
 .hs-vignette { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 45%, rgba(255,0,0,.55) 100%); }
 .hs-lowhp { position: absolute; inset: 0; opacity: 0; background: radial-gradient(ellipse at center, transparent 55%, rgba(120,0,0,.6) 100%); animation: hs-blink 1s infinite; }
+.hs-compass { position: relative; width: ${U(170)}; height: ${U(18)}; margin-top: ${U(3)}; background: linear-gradient(90deg, transparent, rgba(0,0,0,.5) 18%, rgba(0,0,0,.5) 82%, transparent); overflow: hidden; pointer-events: none; }
+.hs-compass::after { content: ''; position: absolute; left: 50%; top: 0; bottom: 0; width: ${U(2)}; margin-left: ${U(-1)}; background: var(--pop); opacity: .8; }
+.hs-compass .card { position: absolute; top: 50%; transform: translate(-50%, -50%); font-size: ${U(10)}; font-weight: 900; color: #fff; text-shadow: 0 1px 2px #000; }
+.hs-compass .card.minor { font-size: ${U(7.5)}; opacity: .6; }
+.hs-compass .pip { position: absolute; top: 50%; width: ${U(9)}; height: ${U(9)}; transform: translate(-50%, -50%) rotate(45deg); background: var(--pc, #ffd21f); border: ${U(1.5)} solid #000; box-shadow: 0 0 ${U(6)} var(--pc, #ffd21f); }
+.hs-compass .pip.edge { opacity: .7; width: ${U(7)}; height: ${U(7)}; }
+.hs-marklabel { font-size: ${U(10)}; font-weight: 800; letter-spacing: .04em; text-shadow: 0 1px 2px #000; max-width: ${U(190)}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hs-prog { display: flex; align-items: center; gap: ${U(5)}; font-size: ${U(11)}; color: #fff; text-shadow: 0 1px 2px #000; }
+.hs-prog .bar { position: relative; width: ${U(46)}; height: ${U(5)}; background: rgba(0,0,0,.55); border: ${U(1)} solid rgba(255,255,255,.5); overflow: hidden; transform: skew(-18deg); }
+.hs-prog .bar i { position: absolute; inset: 0; transform-origin: left; transform: scaleX(0); transition: transform .3s; }
+.hs-prog .bar.xp i { background: var(--cool); }
+.hs-prog .bar.chaos i { background: linear-gradient(90deg, #ffb01f, var(--hot)); }
+.hs-prog .bar.chaos.hot { animation: hs-blink .6s infinite; }
 .hs-objective { position: absolute; left: 50%; top: calc(var(--st) + ${U(8)}); transform: translateX(-50%); max-width: ${U(330)};
   background: var(--panel); border: ${U(2)} solid var(--pop); border-radius: ${U(4)}; padding: ${U(4)} ${U(12)} ${U(5)}; text-align: center; box-shadow: ${U(3)} ${U(3)} 0 var(--ink); }
 .hs-objective h4 { margin: 0; font-size: ${U(10)}; color: var(--pop); letter-spacing: .14em; }

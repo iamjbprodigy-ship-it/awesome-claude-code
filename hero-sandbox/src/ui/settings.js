@@ -6,6 +6,8 @@ export const DEFAULTS = {
   sensitivity: 1, // multiplier on CameraRig defaults
   invertY: false,
   volume: 0.8,
+  musicVolume: 0.6,
+  aimAssist: true, // touch only
   haptics: true,
   showFps: false,
   lastHero: null,
