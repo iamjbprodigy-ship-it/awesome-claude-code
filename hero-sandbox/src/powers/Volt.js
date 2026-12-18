@@ -285,10 +285,6 @@ export class Volt extends PowerSet {
       this.vel.x = curDir.x * speed;
       this.vel.z = curDir.z * speed;
 
-      if (input.pressed('jump')) {
-        this.vel.y = (this.stats.jumpSpeed ?? 11) + Math.min(speed * 0.06, 7);
-        game.events.emit('hero:jump', {});
-      }
     } else if (mag > 0.1) {
       // air control: steer a bit, can't accelerate past current speed
       const before = speed;
@@ -300,6 +296,15 @@ export class Volt extends PowerSet {
         this.vel.x *= k;
         this.vel.z *= k;
       }
+    }
+
+    // jump: buffered press (~120 ms early still counts) + coyote time after running off a ledge
+    if ((traction || hero.canJump) && input.buffered('jump')) {
+      input.consume('jump');
+      this.vel.y = (this.stats.jumpSpeed ?? 11) + Math.min(this.speed * 0.06, 7);
+      hero.grounded = false;
+      hero._groundGrace = 0;
+      game.events.emit('hero:jump', {});
     }
 
     if (skimming) {
@@ -338,6 +343,7 @@ export class Volt extends PowerSet {
         const type = hit?.userData?.type;
         if (hit && Math.abs(hit.normal.y) < 0.35 && type !== 'ground' && _wish.dot(hit.normal) < -0.5) {
           this.mode = 'wall';
+          input.consume('jump'); // a press from before the wall shouldn't kick straight off it
           this.wall.n.copy(hit.normal).setY(0).normalize();
           this.wall.speed = clamp(speed * 0.8, 20, 75);
           // close the gap to the wall this frame, rest goes upward
@@ -367,9 +373,10 @@ export class Volt extends PowerSet {
       this._sound('whoosh', { position: pos, volume: 0.5, pitch: 1.3 });
       return;
     }
-    if (game.input.pressed('jump') || into < 0.2 || this.wall.speed < 9) {
+    const jump = game.input.buffered('jump');
+    if (jump || into < 0.2 || this.wall.speed < 9) {
       // kick off the wall
-      const jump = game.input.pressed('jump');
+      if (jump) game.input.consume('jump');
       this.mode = 'run';
       this.vel.set(n.x * (jump ? 16 : 5), jump ? 9 : 0, n.z * (jump ? 16 : 5));
       return;

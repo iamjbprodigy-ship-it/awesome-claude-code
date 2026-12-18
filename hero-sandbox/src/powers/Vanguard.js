@@ -6,6 +6,7 @@ import { Projectiles } from './vanguard/Projectiles.js';
 import { Shield } from './vanguard/Shield.js';
 import { Unibeam } from './vanguard/Unibeam.js';
 import { HUD } from './vanguard/HUD.js';
+import { G } from '../core/Physics.js';
 
 /**
  * VANGUARD — an original genius engineer in a gunmetal/teal powered suit.
@@ -24,6 +25,8 @@ const _a = new THREE.Vector3();
 const _b = new THREE.Vector3();
 const _c = new THREE.Vector3();
 const _right = new THREE.Vector3();
+const _down = new THREE.Vector3(0, -1, 0);
+const _o = new THREE.Vector3();
 const UP = new THREE.Vector3(0, 1, 0);
 
 const LOCK_RANGE = 150;
@@ -297,8 +300,18 @@ export class Vanguard extends PowerSet {
     if (!h.flying && h.alive) {
       if (!h.grounded && input.down('jump')) {
         this.jumpHold += dt;
-        if (this.jumpHold > 0.25 || (input.pressed('jump') && h.airTime > 0.12)) h.setFlying(true);
+        if (this.jumpHold > 0.25) h.setFlying(true);
       } else if (!input.down('jump')) this.jumpHold = 0;
+      // second tap mid-jump: buffered so a quick tap just after take-off still counts,
+      // but never while a coyote ground jump is still possible (Hero takes that one)
+      if (!h.flying && !h.grounded && !h.canJump && h.airTime > 0.12 && input.buffered('jump')) {
+        // falling and about to land: leave the press for the hop on landing instead of taking off
+        const landing = h.velocity.y < 0 && g.physics.raycast(_o.copy(h.position).setY(h.position.y + 0.2), _down, 1.4, G.STATIC, h.body);
+        if (!landing) {
+          input.consume('jump');
+          h.setFlying(true);
+        }
+      }
     }
     if (h.flying && !this.flight.engaged) this.flight.engage();
     else if (!h.flying && this.flight.engaged) this.flight.disengage();
