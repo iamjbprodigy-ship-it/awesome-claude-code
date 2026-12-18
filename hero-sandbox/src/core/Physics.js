@@ -92,12 +92,26 @@ export class Physics {
     if (!entry || !this.tracked.has(entry)) return;
     this.tracked.delete(entry);
     this.byHandle.delete(entry.collider.handle);
-    this.world.removeRigidBody(entry.body);
+    this.removeBody(entry.body);
   }
 
+  /**
+   * Bodies are disabled now and freed just before the next world step, so code that still holds a
+   * reference this frame (a loop over dynamicsInRadius, a thrown-object tracker) can read it safely.
+   * Reading a freed Rapier body panics inside WASM and breaks the whole physics world.
+   */
   removeBody(body) {
+    if (!body || body.__removing || !body.isValid()) return;
+    body.__removing = true;
     for (let i = 0; i < body.numColliders(); i++) this.byHandle.delete(body.collider(i).handle);
-    this.world.removeRigidBody(body);
+    body.setEnabled(false);
+    (this._doomed ??= []).push(body);
+  }
+
+  _flushRemovals() {
+    if (!this._doomed?.length) return;
+    for (const b of this._doomed) if (b.isValid()) this.world.removeRigidBody(b);
+    this._doomed.length = 0;
   }
 
   // ---------- queries ----------
@@ -163,6 +177,7 @@ export class Physics {
     const n = Math.min(Math.ceil(dt / this.maxSubstep), 4);
     const sub = Math.min(dt / n, 1 / 30);
     this.world.timestep = sub;
+    this._flushRemovals();
     for (let i = 0; i < n; i++) {
       this.world.step(this.events);
       this.events.drainCollisionEvents((h1, h2, started) => {

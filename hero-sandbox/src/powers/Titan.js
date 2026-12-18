@@ -397,7 +397,7 @@ export class Titan extends PowerSet {
     // light things fly very fast, a 1.5 t car ~60 m/s, bigger slabs slower
     const speed = THREE.MathUtils.clamp(60 * Math.sqrt(1500 / mass), 18, 100) * (1 + 0.3 * this.rage01);
     const target = this.rig.aimPoint(500, new THREE.Vector3());
-    const from = h.body ? new THREE.Vector3().copy(h.body.translation()) : hero.chest(new THREE.Vector3()).setY(hero.position.y + 3.5);
+    const from = h.body?.isValid?.() ? new THREE.Vector3().copy(h.body.translation()) : hero.chest(new THREE.Vector3()).setY(hero.position.y + 3.5);
     const dir = target.sub(from).normalize();
     // gravity compensation for long throws
     const dist = Math.min(this.rig.camera.position.distanceTo(target), 300);
