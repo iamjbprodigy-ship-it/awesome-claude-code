@@ -1,10 +1,11 @@
 import * as THREE from 'three';
-import { HeroModel } from '../../player/HeroModel.js';
+import { HeroModel, pbr, rbox, sphere, cyl, band, badge, polyShape } from '../../player/HeroModel.js';
 
 /**
- * Vanguard armour: an original gunmetal + teal powered suit built on the shared procedural humanoid.
- * Angular helmet with a single visor slit, hex chest emitter, hex-prism shoulder missile pods,
- * back thruster pack, palm + boot nozzles with additive blue-white flames.
+ * Vanguard armour: an original gunmetal + teal powered suit over a dark flexible undersuit. Bevelled clear-coated
+ * plates (layered chest shell, abdominal bands, tassets, thigh/shin/forearm plates), an angular helmet with a single
+ * visor slit, hex chest emitter set in a dark recess, hex-prism shoulder missile pods, back thruster pack with vents,
+ * palm + boot nozzles with additive blue-white flames.
  *
  * Vanguard drives `model.vg` each frame (thrust, pitch, roll, aimUp, fire timers, beam/shield/land flags).
  */
@@ -20,24 +21,17 @@ function flameGeo() {
 
 export class VanguardModel extends HeroModel {
   constructor() {
-    super({ suit: 0x5b6571, accent: 0x179d9a, skin: 0x3a4149, metal: 0.25, emissive: 0x7ff6ff });
+    super({ suit: 0x5b6571, accent: 0x179d9a, skin: 0x3a4149, metal: 0.25, emissive: 0x7ff6ff }, { body: false });
     const p = this.parts;
-    const plate = new THREE.MeshStandardMaterial({ color: 0x6a7581, roughness: 0.4, metalness: 0.3 });
-    const trim = new THREE.MeshStandardMaterial({ color: 0x1fc4be, roughness: 0.45, metalness: 0.2 });
+    const plate = pbr({ color: 0x6a7581, roughness: 0.32, metalness: 0.72, clearcoat: 1, clearcoatRoughness: 0.18 });
+    const trim = pbr({ color: 0x1fc4be, roughness: 0.35, metalness: 0.45, clearcoat: 0.8, clearcoatRoughness: 0.2 });
     const dark = new THREE.MeshStandardMaterial({ color: 0x15181c, roughness: 0.6, metalness: 0.5 });
     const core = new THREE.MeshStandardMaterial({ color: 0x9ff8ff, emissive: 0x6ff0ff, emissiveIntensity: 2.2 });
     const visor = new THREE.MeshStandardMaterial({ color: 0xbffcff, emissive: 0x5fe8ff, emissiveIntensity: 2.6 });
     const nozzleGlow = new THREE.MeshStandardMaterial({ color: 0x9fe6ff, emissive: 0x3fb8ff, emissiveIntensity: 1.2 });
     this.materials = { ...this.materials, plate, trim, dark, core, visor, nozzleGlow };
+    this.motionProfile = { lean: 0.8, bank: 1, squash: 0.55, limbLag: 0.6, bob: 0.8, twist: 0.7 };
 
-    const add = (geo, mat, parent, x, y, z, rx = 0, ry = 0, rz = 0) => {
-      const m = new THREE.Mesh(geo, mat);
-      m.position.set(x, y, z);
-      m.rotation.set(rx, ry, rz);
-      m.castShadow = true;
-      parent.add(m);
-      return m;
-    };
     const marker = (parent, x, y, z) => {
       const o = new THREE.Object3D();
       o.position.set(x, y, z);
@@ -45,82 +39,101 @@ export class VanguardModel extends HeroModel {
       return o;
     };
 
-    // ---- torso armour ----
-    add(new THREE.BoxGeometry(0.58, 0.32, 0.34), plate, p.torso, 0, 0.47, 0.01); // pectoral shell
-    add(new THREE.BoxGeometry(0.5, 0.05, 0.35), trim, p.torso, 0, 0.3, 0.01); // trim line
-    for (let i = 0; i < 3; i++) add(new THREE.BoxGeometry(0.3 - i * 0.04, 0.07, 0.3), plate, p.torso, 0, 0.23 - i * 0.08, 0.01);
-    const hexGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.04, 6);
-    add(hexGeo, core, p.torso, 0, 0.47, 0.18, PI / 2, 0, 0); // hex chest emitter
-    add(new THREE.CylinderGeometry(0.105, 0.115, 0.03, 6), dark, p.torso, 0, 0.47, 0.168, PI / 2, 0, 0);
-    this.chestEmitter = marker(p.torso, 0, 0.47, 0.24);
-    // back pack
-    add(new THREE.BoxGeometry(0.4, 0.42, 0.12), plate, p.torso, 0, 0.4, -0.19);
-    const packNoz = new THREE.CylinderGeometry(0.06, 0.08, 0.14, 8);
-    const backL = add(packNoz, dark, p.torso, -0.11, 0.16, -0.22);
-    const backR = add(packNoz, dark, p.torso, 0.11, 0.16, -0.22);
+    // ---- undersuit (dark, no head: the helmet replaces it)
+    this.buildBody({ torso: 'dark', pelvis: 'dark', upper: 'dark', fore: 'dark', hand: 'dark', thigh: 'dark', shin: 'dark', foot: null, neck: 'dark', noHead: true, noPecs: true });
 
-    // ---- shoulder hex pods (missile launchers) ----
-    const podGeo = new THREE.CylinderGeometry(0.12, 0.12, 0.2, 6);
-    const portGeo = new THREE.CylinderGeometry(0.022, 0.022, 0.02, 6);
+    // ---- torso armour: layered chest shell, collar, trim, abdominal bands
+    this.part(p.torso, rbox(0.54, 0.3, 0.33, 0.07), 'plate', { p: [0, 0.47, 0.015] });
+    this.pair(p.torso, p.torso, rbox(0.24, 0.16, 0.06, 0.03), 'plate', { p: [0.12, 0.5, 0.17], r: [-0.12, 0.28, 0] }); // pectoral overlays
+    this.part(p.torso, rbox(0.34, 0.06, 0.3, 0.025), 'plate', { p: [0, 0.635, -0.01] }); // collar
+    this.part(p.torso, rbox(0.48, 0.035, 0.34, 0.014), 'trim', { p: [0, 0.31, 0.015] });
+    for (let i = 0; i < 3; i++) this.part(p.torso, rbox(0.31 - i * 0.04, 0.065, 0.27 - i * 0.01, 0.025), 'plate', { p: [0, 0.235 - i * 0.075, 0.012] });
+    this.part(p.torso, band(0.152, 0.05, 0.66, 0.014), 'dark', { p: [0, 0.0, 0] }); // waist seal
+    this.part(p.torso, rbox(0.12, 0.05, 0.04, 0.015), 'trim', { p: [0, 0.0, 0.1] }); // buckle
+    // hex chest emitter in a dark recess with teal angled chevrons either side
+    const hexR = (r, h, seg = 6) => cyl(r, r, h, seg);
+    this.part(p.torso, hexR(0.112, 0.03), 'dark', { p: [0, 0.47, 0.183], r: [PI / 2, 0, 0] });
+    this.part(p.torso, hexR(0.075, 0.04), 'core', { p: [0, 0.47, 0.192], r: [PI / 2, 0, 0], shadow: false });
+    const chev = polyShape([
+      [0, 0.04],
+      [0.06, 0.0],
+      [0, -0.04],
+      [0.018, 0],
+    ]);
+    this.pair(p.torso, p.torso, badge(chev, 0.006, 0.004), 'trim', { p: [0.13, 0.47, 0.19], r: [0, 0.3, 0] });
+    this.chestEmitter = marker(p.torso, 0, 0.47, 0.24);
+
+    // ---- back pack with vents and twin thrusters
+    this.part(p.torso, rbox(0.4, 0.42, 0.12, 0.04), 'plate', { p: [0, 0.4, -0.19] });
+    for (let i = 0; i < 3; i++) this.part(p.torso, rbox(0.26, 0.02, 0.02, 0.008), 'dark', { p: [0, 0.52 - i * 0.05, -0.252] });
+    this.part(p.torso, rbox(0.03, 0.36, 0.02, 0.01), 'trim', { p: [0, 0.4, -0.252] });
+    const backL = marker(p.torso, -0.11, 0.16, -0.22);
+    const backR = marker(p.torso, 0.11, 0.16, -0.22);
+    const packNoz = cyl(0.06, 0.08, 0.14, 8);
+    this.part(backL, packNoz, 'dark');
+    this.part(backR, packNoz, 'dark');
+    this.part(backL, cyl(0.065, 0.065, 0.02, 8), 'trim', { p: [0, 0.06, 0] });
+    this.part(backR, cyl(0.065, 0.065, 0.02, 8), 'trim', { p: [0, 0.06, 0] });
+
+    // ---- shoulder hex pods (missile launchers)
+    const podGeo = hexR(0.12, 0.2);
+    const portGeo = hexR(0.022, 0.02);
     this.pods = [];
     for (const s of [-1, 1]) {
       const pod = new THREE.Group();
       pod.position.set(s * 0.29, 0.74, -0.06);
       pod.rotation.set(-0.35, 0, s * -0.12);
       p.torso.add(pod);
-      add(podGeo, plate, pod, 0, 0, 0);
-      add(new THREE.CylinderGeometry(0.128, 0.128, 0.035, 6), trim, pod, 0, -0.07, 0);
+      this.part(pod, podGeo, 'plate');
+      this.part(pod, hexR(0.128, 0.035), 'trim', { p: [0, -0.07, 0] });
+      this.part(pod, hexR(0.1, 0.012), 'dark', { p: [0, 0.1, 0] });
       for (let i = 0; i < 4; i++) {
         const a = (i / 4) * PI * 2 + PI / 4;
-        add(portGeo, core, pod, Math.cos(a) * 0.06, 0.101, Math.sin(a) * 0.06);
+        this.part(pod, portGeo, 'core', { p: [Math.cos(a) * 0.06, 0.104, Math.sin(a) * 0.06], shadow: false });
       }
       this.pods.push({ group: pod, port: marker(pod, 0, 0.16, 0) });
     }
 
-    // ---- helmet ----
-    p.head.visible = false;
-    p.neck.children.forEach((c) => {
-      if (c !== p.head) c.visible = false; // hide default hair cap
-    });
-    add(new THREE.BoxGeometry(0.26, 0.3, 0.29), plate, p.neck, 0, 0.13, 0);
-    add(new THREE.BoxGeometry(0.2, 0.12, 0.08), plate, p.neck, 0, 0.03, 0.12, 0.35, 0, 0); // angular jaw
-    add(new THREE.BoxGeometry(0.04, 0.1, 0.3), trim, p.neck, 0, 0.27, -0.01); // crest fin
-    add(new THREE.BoxGeometry(0.27, 0.07, 0.04), dark, p.neck, 0, 0.16, 0.135); // visor band
-    add(new THREE.BoxGeometry(0.21, 0.022, 0.02), visor, p.neck, 0, 0.165, 0.158); // visor slit
-    add(new THREE.BoxGeometry(0.03, 0.12, 0.2), trim, p.neck, -0.135, 0.12, 0); // ear fins
-    add(new THREE.BoxGeometry(0.03, 0.12, 0.2), trim, p.neck, 0.135, 0.12, 0);
+    // ---- helmet
+    this.part(p.neck, rbox(0.25, 0.28, 0.28, 0.07), 'plate', { p: [0, 0.14, 0] });
+    this.part(p.neck, rbox(0.21, 0.15, 0.07, 0.03), 'plate', { p: [0, 0.09, 0.12], r: [0.12, 0, 0] }); // faceplate
+    this.part(p.neck, rbox(0.19, 0.1, 0.08, 0.03), 'plate', { p: [0, 0.03, 0.115], r: [0.35, 0, 0] }); // angular jaw
+    this.pair(p.neck, p.neck, rbox(0.05, 0.08, 0.1, 0.018), 'plate', { p: [0.085, 0.03, 0.09], r: [0.3, 0.5, 0] }); // cheek guards
+    this.part(p.neck, rbox(0.035, 0.09, 0.3, 0.014), 'trim', { p: [0, 0.275, -0.01] }); // crest fin
+    this.part(p.neck, rbox(0.26, 0.065, 0.05, 0.02), 'dark', { p: [0, 0.165, 0.13] }); // visor band
+    this.part(p.neck, rbox(0.2, 0.022, 0.02, 0.008), 'visor', { p: [0, 0.168, 0.157], shadow: false }); // visor slit
+    this.pair(p.neck, p.neck, rbox(0.03, 0.12, 0.2, 0.012), 'trim', { p: [0.135, 0.12, 0] }); // ear fins
+    this.pair(p.neck, p.neck, cyl(0.018, 0.018, 0.012, 6), 'core', { p: [0.152, 0.12, 0.02], r: [0, 0, PI / 2], shadow: false });
 
-    // ---- arms ----
-    const nozzle = new THREE.CylinderGeometry(0.055, 0.065, 0.04, 8);
+    // ---- arms
+    const nozzle = cyl(0.055, 0.065, 0.04, 8);
     const disc = new THREE.CircleGeometry(0.045, 8).rotateX(PI / 2);
     this.palms = [];
-    for (const [arm, fore] of [
-      [p.armL, p.foreL],
-      [p.armR, p.foreR],
-    ]) {
-      add(new THREE.BoxGeometry(0.18, 0.14, 0.18), plate, arm, 0, -0.02, 0); // pauldron
-      add(new THREE.BoxGeometry(0.15, 0.2, 0.15), plate, fore, 0, -0.18, 0); // gauntlet
-      add(new THREE.BoxGeometry(0.155, 0.03, 0.155), trim, fore, 0, -0.08, 0);
-      add(nozzle, dark, fore, 0, -0.33, 0);
-      add(disc, nozzleGlow, fore, 0, -0.352, 0);
-      this.palms.push(marker(fore, 0, -0.37, 0));
-    }
+    this.pair(p.armL, p.armR, rbox(0.2, 0.15, 0.2, 0.045), 'plate', { p: [0.01, 0.0, 0], r: [0, 0, -0.15] }); // pauldron
+    this.pair(p.armL, p.armR, rbox(0.205, 0.03, 0.205, 0.012), 'trim', { p: [0.015, -0.08, 0], r: [0, 0, -0.15] });
+    this.pair(p.armL, p.armR, rbox(0.12, 0.17, 0.12, 0.035), 'plate', { p: [0, -0.2, 0] }); // bicep plate
+    this.pair(p.foreL, p.foreR, sphere(0.06), 'dark'); // elbow joint
+    this.pair(p.foreL, p.foreR, rbox(0.15, 0.2, 0.15, 0.04), 'plate', { p: [0, -0.18, 0] }); // gauntlet
+    this.pair(p.foreL, p.foreR, rbox(0.155, 0.03, 0.155, 0.012), 'trim', { p: [0, -0.08, 0] });
+    this.pair(p.foreL, p.foreR, nozzle, 'dark', { p: [0, -0.33, 0] });
+    this.pair(p.foreL, p.foreR, disc, 'nozzleGlow', { p: [0, -0.352, 0], shadow: false });
+    for (const fore of [p.foreL, p.foreR]) this.palms.push(marker(fore, 0, -0.37, 0));
 
-    // ---- legs ----
-    this.boots = [];
-    for (const [leg, shin] of [
-      [p.legL, p.shinL],
-      [p.legR, p.shinR],
-    ]) {
-      add(new THREE.BoxGeometry(0.2, 0.3, 0.2), plate, leg, 0, -0.2, 0.01); // thigh plate
-      add(new THREE.BoxGeometry(0.15, 0.1, 0.16), trim, shin, 0, 0, 0.03); // knee cap
-      add(new THREE.BoxGeometry(0.17, 0.12, 0.27), plate, shin, 0, -0.42, 0.04); // boot
-      add(nozzle, dark, shin, 0, -0.49, -0.02);
-      add(disc, nozzleGlow, shin, 0, -0.512, -0.02);
-      this.boots.push(marker(shin, 0, -0.52, -0.02));
-    }
+    // ---- hips + legs
+    this.pair(p.hips, p.hips, rbox(0.07, 0.17, 0.2, 0.025), 'plate', { p: [0.18, -0.06, 0], r: [0, 0, 0.12] }); // tassets
+    this.part(p.hips, rbox(0.16, 0.12, 0.05, 0.02), 'plate', { p: [0, -0.06, 0.13], r: [-0.1, 0, 0] }); // codpiece plate
+    this.pair(p.legL, p.legR, rbox(0.2, 0.3, 0.2, 0.05), 'plate', { p: [0, -0.2, 0.01] }); // thigh plate
+    this.pair(p.legL, p.legR, rbox(0.205, 0.025, 0.205, 0.01), 'trim', { p: [0, -0.33, 0.01] });
+    this.pair(p.shinL, p.shinR, rbox(0.15, 0.1, 0.16, 0.035), 'trim', { p: [0, 0, 0.03] }); // knee cap
+    this.pair(p.shinL, p.shinR, rbox(0.15, 0.28, 0.13, 0.04), 'plate', { p: [0, -0.2, 0.035] }); // shin plate
+    this.pair(p.shinL, p.shinR, rbox(0.17, 0.12, 0.27, 0.04), 'plate', { p: [0, -0.42, 0.04] }); // boot
+    this.pair(p.shinL, p.shinR, nozzle, 'dark', { p: [0, -0.49, -0.02] });
+    this.pair(p.shinL, p.shinR, disc, 'nozzleGlow', { p: [0, -0.512, -0.02], shadow: false });
+    this.boots = [marker(p.shinL, 0, -0.52, -0.02), marker(p.shinR, 0, -0.52, -0.02)];
 
-    // ---- flames ----
+    this.finalize();
+
+    // ---- flames (separate additive meshes: animated per frame)
     const fg = flameGeo();
     this.flameGeo = fg;
     const outerMat = new THREE.MeshBasicMaterial({ color: 0x4fb8ff, transparent: true, opacity: 0.65, blending: THREE.AdditiveBlending, depthWrite: false });
@@ -259,5 +272,7 @@ export class VanguardModel extends HeroModel {
   dispose() {
     this.flameGeo.dispose();
     this.flameMats.forEach((m) => m.dispose());
+    for (const m of Object.values(this.materials)) m.dispose?.();
+    this.disposeSkins();
   }
 }

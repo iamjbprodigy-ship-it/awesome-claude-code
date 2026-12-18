@@ -19,11 +19,16 @@ import { HeroModel } from './HeroModel.js';
  *   hero.invulnerable               -> ignore damage
  *   hero.ghost                      -> collide only with STATIC (no pushing debris), e.g. phasing
  *   hero.forward(out) / hero.aimDir(out) helpers
+ *
+ * Game feel: ability and jump presses are buffered (input.buffered, ~120 ms) so a press just before a
+ * cooldown ends / just before landing still fires; coyote time (hero.coyoteTime, 0.1 s) allows a normal
+ * jump shortly after running off a ledge. hero.canJump is true while a ground jump would be accepted.
  */
 const _move = new THREE.Vector3();
 const _wish = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
 const _right = new THREE.Vector3();
+const _wish3 = new THREE.Vector3();
 
 export class Hero {
   constructor(game, PowerSetClass) {
@@ -47,6 +52,8 @@ export class Hero {
     this.faceAim = false; // powers set true to keep the body turned toward the camera aim
     this.airTime = 0;
     this.lastHitTime = 0;
+    this.coyoteTime = 0.1; // s of jump grace after leaving a ledge
+    this._groundGrace = 0;
 
     // capsule
     this.radius = 0.4 * this.scale;
@@ -119,6 +126,11 @@ export class Hero {
     }
   }
 
+  /** True while a ground jump would be accepted (grounded, or within coyote time of walking off a ledge). */
+  get canJump() {
+    return !this.flying && (this.grounded || (this._groundGrace > 0 && this.velocity.y <= 0.5));
+  }
+
   heal(n) {
     this.health = Math.min(this.stats.maxHealth, this.health + n);
   }
@@ -130,7 +142,9 @@ export class Hero {
       const st = this.abilityState[i];
       st.cooldownLeft = Math.max(0, st.cooldownLeft - dt);
       const btn = names[i];
-      if (input.pressed(btn) && st.cooldownLeft <= 0 && this.energy >= (a.energy ?? 0)) {
+      // buffered: a press up to ~120 ms before the cooldown ends / energy refills still fires
+      if (!st.active && input.buffered(btn) && st.cooldownLeft <= 0 && this.energy >= (a.energy ?? 0)) {
+        input.consume(btn);
         this.energy -= a.energy ?? 0;
         st.active = true;
         a.onPress?.();
@@ -176,7 +190,8 @@ export class Hero {
         const sp = (boost ? s.flyBoostSpeed : s.flySpeed) * this.speedMultiplier;
         // fly toward camera aim when moving forward
         const aim = this.aimDir(_move);
-        const wish3 = new THREE.Vector3()
+        const wish3 = _wish3
+          .set(0, 0, 0)
           .addScaledVector(aim, input.move.y)
           .addScaledVector(_right, input.move.x);
         wish3.y += input.vertical;
@@ -193,9 +208,12 @@ export class Hero {
         const k = 1 - Math.exp(-dt * (this.grounded ? 12 : 3) * control);
         this.velocity.x += (tx - this.velocity.x) * k;
         this.velocity.z += (tz - this.velocity.z) * k;
-        if (this.grounded && input.pressed('jump')) {
+        // buffered jump + coyote time
+        if (this.canJump && input.buffered('jump')) {
+          input.consume('jump');
           this.velocity.y = s.jumpSpeed;
           this.grounded = false;
+          this._groundGrace = 0;
           this.game.events.emit('hero:jump', {});
         }
         this.velocity.y += GRAVITY * s.gravityScale * dt;
@@ -239,6 +257,11 @@ export class Hero {
       }
     }
     this.airTime = this.grounded ? 0 : this.airTime + dt;
+    this._groundGrace = this.grounded ? this.coyoteTime : Math.max(0, this._groundGrace - dt);
+    if (this.flying) {
+      this._groundGrace = 0;
+      input.consume('jump'); // jump = ascend while flying; don't carry it into a hop on landing
+    }
     if (this.position.y < -30) {
       this.position.copy(this.game.world.spawnPoint);
       this.body.setNextKinematicTranslation({ x: this.position.x, y: this.position.y + 2, z: this.position.z });

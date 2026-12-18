@@ -33,27 +33,118 @@
     #ui { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
     /* UI elements opt in to pointer events themselves (see src/ui/styles.js) */
     #ui button, #ui input, #ui select { pointer-events: auto; }
-    #rotate { display: none; position: fixed; inset: 0; z-index: 100; background: #0b0f1a;
-      flex-direction: column; gap: 18px; align-items: center; justify-content: center; text-align: center; font-size: 18px; padding: 24px;
-      font-weight: 700; letter-spacing: .04em; }
-    #rotate .phone { width: 46px; height: 80px; border: 4px solid #ffd21f; border-radius: 9px; animation: hs-rot 1.8s ease-in-out infinite; }
-    #rotate b { font: 900 28px Impact, "Arial Black", sans-serif; color: #ffd21f; text-transform: uppercase; }
-    @keyframes hs-rot { 0%, 25% { transform: rotate(0); } 60%, 100% { transform: rotate(-90deg); } }
-    @media (orientation: portrait) and (max-width: 900px) { #rotate { display: flex; } }
-    #boot { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; gap: 14px; align-items: center; justify-content: center;
-      background: radial-gradient(circle at 50% 45%, #1b2756, #0b0f1a 70%); }
-    #boot .logo { font: 900 34px Impact, "Arial Black", sans-serif; color: #ffd21f; background: #ff3b3b; padding: 4px 16px 6px; border: 3px solid #0b0d14;
-      box-shadow: 5px 5px 0 #0b0d14; transform: skew(-8deg) rotate(-2deg); text-shadow: 2px 2px 0 #0b0d14; letter-spacing: .03em; }
-    #boot .logo b { color: #fff; }
-    #boot .msg { font-size: 13px; letter-spacing: .3em; opacity: .8; animation: hs-b 1s ease-in-out infinite; }
-    @keyframes hs-b { 50% { opacity: .35; } }
+    /* ---------- rotate-to-landscape (phones held upright) ---------- */
+    #rotate { display: none; position: fixed; inset: 0; z-index: 100; background: radial-gradient(circle at 50% 40%, #1b2756, #0b0f1a 75%);
+      flex-direction: column; gap: 16px; align-items: center; justify-content: center; text-align: center; font-size: 15px; padding: 24px;
+      font-weight: 700; letter-spacing: .03em; color: #dfe6ff; }
+    #rotate svg { width: 96px; height: 96px; overflow: visible; }
+    #rotate .ph { transform-box: fill-box; transform-origin: center; animation: hs-rot 2.2s cubic-bezier(.6,0,.3,1) infinite; }
+    #rotate .ar { opacity: 0; animation: hs-rot-ar 2.2s ease-in-out infinite; }
+    #rotate b { font: 900 26px Impact, "Arial Black", sans-serif; color: #ffd21f; text-transform: uppercase; letter-spacing: .04em;
+      text-shadow: 2px 2px 0 #0b0d14; }
+    @keyframes hs-rot { 0%, 20% { transform: rotate(0); } 55%, 85% { transform: rotate(-90deg); } 100% { transform: rotate(-90deg); opacity: 0; } }
+    @keyframes hs-rot-ar { 0%, 15% { opacity: 0; } 30%, 60% { opacity: 1; } 75%, 100% { opacity: 0; } }
+    @media (orientation: portrait) and (max-width: 900px), (orientation: portrait) and (pointer: coarse) { #rotate { display: flex; } }
+
+    /* ---------- splash + loader (driven by src/ui/Loader.js) ---------- */
+    #boot { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3.2vmin;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); overflow: hidden;
+      background: radial-gradient(circle at 1px 1px, rgba(255,255,255,.07) 1.2px, transparent 1.6px) 0 0 / 7px 7px,
+        radial-gradient(ellipse at 50% 38%, #24357a 0%, #121a3d 45%, #0b0f1a 80%);
+      transition: opacity .5s ease; }
+    #boot.hs-boot-done { opacity: 0; pointer-events: none; }
+    #boot.hs-boot-done .hs-boot-main { transform: scale(1.08); transition: transform .55s cubic-bezier(.3,0,.2,1); }
+    .hs-boot-streaks { position: absolute; inset: 0; pointer-events: none; }
+    .hs-boot-streaks i { position: absolute; left: 0; height: 2px; width: 22vw; border-radius: 2px; opacity: 0;
+      background: linear-gradient(90deg, transparent, rgba(255,210,31,.55)); animation: hs-streak 2.6s linear infinite; }
+    .hs-boot-streaks i:nth-child(1) { top: 18%; animation-delay: .1s; }
+    .hs-boot-streaks i:nth-child(2) { top: 31%; animation-delay: 1.3s; width: 14vw; }
+    .hs-boot-streaks i:nth-child(3) { top: 64%; animation-delay: .7s; }
+    .hs-boot-streaks i:nth-child(4) { top: 78%; animation-delay: 1.9s; width: 30vw; }
+    .hs-boot-streaks i:nth-child(5) { top: 48%; animation-delay: 2.3s; width: 10vw; }
+    @keyframes hs-streak { 0% { transform: translateX(-30vw); opacity: 0; } 15% { opacity: 1; } 70% { opacity: .8; } 100% { transform: translateX(120vw); opacity: 0; } }
+    .hs-boot-main { position: relative; display: flex; flex-direction: column; align-items: center; gap: 1.6vmin; }
+    .hs-boot-glow { position: absolute; left: 50%; top: 14vmin; width: 52vmin; height: 52vmin; margin: -26vmin 0 0 -26vmin; border-radius: 50%;
+      background: radial-gradient(circle, rgba(255,90,60,.38), rgba(255,59,59,0) 65%); animation: hs-glow 2.4s ease-in-out infinite; }
+    .hs-boot-mark { position: relative; width: 30vmin; height: 30vmin; max-width: 170px; max-height: 170px; min-width: 90px; min-height: 90px;
+      filter: drop-shadow(0 6px 0 rgba(0,0,0,.35)); animation: hs-mark-in .7s cubic-bezier(.2,1.5,.4,1) both; }
+    .hs-boot-mark .burst { transform-box: fill-box; transform-origin: center; animation: hs-spin 24s linear infinite; }
+    .hs-boot-mark .shield { transform-box: fill-box; transform-origin: center; animation: hs-beat 2.4s ease-in-out infinite; }
+    .hs-boot-mark .bolt { animation: hs-flick 3.2s steps(1) infinite; }
+    .hs-boot-title { font: 900 clamp(28px, 8.4vmin, 52px)/.9 Impact, "Futura-CondensedExtraBold", "AvenirNextCondensed-Heavy", "Arial Black", sans-serif;
+      color: #ffd21f; background: #ff3b3b; padding: .1em .45em .16em; border: 3px solid #0b0d14; box-shadow: 5px 5px 0 #0b0d14;
+      transform: skew(-8deg) rotate(-2deg); text-shadow: 2px 2px 0 #0b0d14; letter-spacing: .03em; text-transform: uppercase; white-space: nowrap;
+      animation: hs-title-in .6s .12s cubic-bezier(.2,1.4,.4,1) both; }
+    .hs-boot-title b { color: #fff; }
+    .hs-boot-sub { font-size: clamp(10px, 2.6vmin, 13px); letter-spacing: .34em; text-transform: uppercase; color: #c9d3f5; opacity: .85; font-weight: 700;
+      animation: hs-fadeup .6s .3s ease-out both; }
+    .hs-boot-load { width: min(68vw, 380px); display: flex; flex-direction: column; gap: 6px; animation: hs-fadeup .6s .35s ease-out both; }
+    .hs-boot-bar { position: relative; height: 14px; border: 3px solid #0b0d14; background: rgba(255,255,255,.1); transform: skew(-14deg);
+      box-shadow: 3px 3px 0 #0b0d14; overflow: hidden; }
+    .hs-boot-bar i { position: absolute; inset: 0; transform-origin: left; transform: scaleX(0); will-change: transform;
+      background: repeating-linear-gradient(-45deg, #ffd21f 0 8px, #ffb800 8px 16px); }
+    .hs-boot-bar::after { content: ""; position: absolute; top: 0; bottom: 0; width: 30%; left: 0;
+      background: linear-gradient(90deg, transparent, rgba(255,255,255,.45), transparent); animation: hs-shine 1.6s ease-in-out infinite; }
+    .hs-boot-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 12px; font-weight: 800; letter-spacing: .06em; }
+    .hs-boot-status { color: #fff; text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .hs-boot-status::after { content: "…"; }
+    .hs-boot-pct { color: #ffd21f; font-variant-numeric: tabular-nums; font-family: ui-monospace, Menlo, monospace; }
+    .hs-boot-tip { min-height: 1.3em; font-size: 11.5px; color: #aeb9de; text-align: center; transition: opacity .25s; }
+    .hs-boot-tip.swap { opacity: 0; }
+    .hs-boot-retry { margin-top: 6px; font: 900 18px Impact, "Arial Black", sans-serif; text-transform: uppercase; letter-spacing: .04em; padding: 8px 22px;
+      color: #0b0d14; background: #ffd21f; border: 3px solid #0b0d14; box-shadow: 4px 4px 0 #0b0d14; transform: skew(-8deg); cursor: pointer; }
+    .hs-boot-retry:active { transform: skew(-8deg) translate(2px, 2px); box-shadow: 2px 2px 0 #0b0d14; }
+    #boot.hs-boot-error .hs-boot-bar i { background: #ff3b3b; }
+    #boot.hs-boot-ready .hs-boot-status::after,
+    #boot.hs-boot-error .hs-boot-status::after, #boot.hs-boot-error .hs-boot-bar::after { content: none; }
+    @keyframes hs-spin { to { transform: rotate(360deg); } }
+    @keyframes hs-beat { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.045); } }
+    @keyframes hs-flick { 0%, 92%, 96% { opacity: 1; } 94%, 98% { opacity: .35; } }
+    @keyframes hs-glow { 50% { opacity: .55; transform: scale(.92); } }
+    @keyframes hs-shine { from { transform: translateX(-120%); } to { transform: translateX(420%); } }
+    @keyframes hs-mark-in { from { opacity: 0; transform: scale(.4) rotate(-25deg); } }
+    @keyframes hs-title-in { from { opacity: 0; transform: skew(-8deg) rotate(-2deg) translateY(16px) scale(.85); } }
+    @keyframes hs-fadeup { from { opacity: 0; transform: translateY(10px); } }
+    @media (max-height: 340px) { .hs-boot-sub { display: none; } #boot { gap: 2vmin; } }
+    @media (prefers-reduced-motion: reduce) {
+      #boot *, #boot *::after, #rotate * { animation-duration: .01s !important; animation-iteration-count: 1 !important; }
+    }
   </style>
 </head>
 <body>
   <canvas id="game"></canvas>
   <div id="ui"></div>
-  <div id="boot"><div class="logo">HERO <b>SANDBOX</b></div><div class="msg">LOADING…</div></div>
-  <div id="rotate"><div class="phone"></div><b>Rotate to landscape</b><span>Hero Sandbox plays sideways</span></div>
+  <div id="boot" role="progressbar" aria-label="Loading Hero Sandbox" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+    <div class="hs-boot-streaks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+    <div class="hs-boot-main">
+      <div class="hs-boot-glow" aria-hidden="true"></div>
+      <svg class="hs-boot-mark" viewBox="0 0 512 512" aria-hidden="true">
+        <g class="burst"><polygon fill="#ff3b3b" stroke="#0b0d14" stroke-width="14" stroke-linejoin="round"
+          points="256,40 296,146 398,84 366,196 476,212 380,280 444,378 332,356 318,470 256,382 194,470 180,356 68,378 132,280 36,212 146,196 114,84 216,146"/></g>
+        <g class="shield">
+          <path fill="#ffd21f" stroke="#0b0d14" stroke-width="16" stroke-linejoin="round" d="M256 136 L356 174 L344 292 Q322 366 256 404 Q190 366 168 292 L156 174 Z"/>
+          <path fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" opacity=".55" d="M190 196 L188 270"/>
+          <path class="bolt" fill="#0b0d14" d="M272 176 L204 286 L250 286 L230 370 L312 250 L264 250 L292 176 Z"/>
+        </g>
+      </svg>
+      <div class="hs-boot-title">Hero <b>Sandbox</b></div>
+      <div class="hs-boot-sub">Superpowered city sandbox</div>
+    </div>
+    <div class="hs-boot-load">
+      <div class="hs-boot-bar"><i></i></div>
+      <div class="hs-boot-row"><span class="hs-boot-status">Loading</span><span class="hs-boot-pct">0%</span></div>
+      <div class="hs-boot-tip"></div>
+    </div>
+  </div>
+  <div id="rotate" role="alert">
+    <svg viewBox="0 0 96 96" aria-hidden="true">
+      <path class="ar" d="M70 18 A34 34 0 0 1 84 46" fill="none" stroke="#3bc8ff" stroke-width="5" stroke-linecap="round"/>
+      <path class="ar" d="M76 44 L84 48 L88 39" fill="none" stroke="#3bc8ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <g class="ph"><rect x="30" y="14" width="36" height="66" rx="8" fill="#121a3d" stroke="#ffd21f" stroke-width="5"/>
+        <rect x="37" y="23" width="22" height="44" rx="2" fill="#24357a"/><circle cx="48" cy="73" r="2.6" fill="#ffd21f"/></g>
+    </svg>
+    <b>Rotate to landscape</b><span>Hero Sandbox plays sideways. Turn your phone to continue.</span>
+  </div>
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>

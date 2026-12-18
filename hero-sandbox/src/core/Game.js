@@ -15,6 +15,7 @@ import { RenderPipeline } from '../render/RenderPipeline.js';
 import { Weather } from '../world/Weather.js';
 import { Surfaces } from '../world/Surfaces.js';
 import { HeroMotion } from '../player/Motion.js';
+import { Perf, freezeStatic } from './Perf.js';
 
 /**
  * Root object. Everything receives `game` and reaches siblings through it:
@@ -62,17 +63,26 @@ export class Game {
     this.audio = new AudioSystem(this);
     this.cameraRig = new CameraRig(this);
 
+    const step = async (p, label) => {
+      this.events.emit('load:progress', { p, label });
+      await new Promise((r) => setTimeout(r)); // let the loading bar repaint
+    };
+    await step(0.05, 'Laying out the city');
     this.world = new City(this);
     await this.world.build();
+    await step(0.45, 'Making buildings breakable');
     this.destruction = new Destruction(this);
     this.destruction.init();
+    await step(0.7, 'Bringing in the weather');
     this.weather = new Weather(this);
     this.weather.init();
     this.surfaces = new Surfaces(this);
     this.surfaces.init();
     this.heroMotion = new HeroMotion(this);
+    await step(0.78, 'Filling the streets');
     this.npcs = new NPCManager(this);
     this.npcs.init();
+    await step(0.92, 'Setting up the camera');
     this.ui = new UI(this);
     this.ui.init();
     this.renderPipeline = new RenderPipeline(this);
@@ -80,6 +90,11 @@ export class Game {
 
     addEventListener('resize', () => this.resize());
     this.resize();
+
+    this.perf = new Perf(this);
+    freezeStatic(this.scene);
+    this.perf.lod.scan(this.scene);
+    await step(1, 'Ready');
   }
 
   resize() {
@@ -203,6 +218,7 @@ export class Game {
     this.ui.update(dt);
     this.input.endFrame();
     this.renderPipeline.render(dt);
+    this.perf?.update(dt);
   }
 }
 

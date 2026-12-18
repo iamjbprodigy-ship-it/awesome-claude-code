@@ -16,6 +16,7 @@ import { SelectScreen, PauseMenu, DeathScreen } from './screens.js';
  *   ui.toast(text, { big?, color?, duration? ms })                   transient message; big = comic "KABOOM" style
  *   ui.haptic(ms | pattern)           navigator.vibrate if enabled in settings
  *   ui.openSelect() / ui.closeSelect()
+ *   ui.revealTitle()                  play the title-screen entrance (main.js calls it after the splash fades)
  *   ui.settings                       { quality, sensitivity, invertY, volume, haptics, showFps, lastHero }
  *   ui.isTouch                        touch controls are shown
  *
@@ -78,6 +79,17 @@ export class UI {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && this.game.hero?.alive && !this.game.paused) this.openPause();
     });
+    // phone turned upright mid-game: the rotate prompt covers the screen, so pause underneath it
+    try {
+      matchMedia('(orientation: portrait)').addEventListener?.('change', (e) => {
+        if (e.matches && this.isTouch && this.game.hero?.alive && !this.game.paused) this.openPause();
+      });
+    } catch {
+      /* old browsers */
+    }
+    g.events.on('quality:changed', () => {
+      if (!this.pause.root.classList.contains('hs-hidden')) this.pause._syncQuality?.();
+    });
     this._mobileGuards();
     this._registerSW();
   }
@@ -115,6 +127,10 @@ export class UI {
     this.touch?.root.classList.add('hs-hidden');
     this.select.show(true, { canGoBack: !!this.game.hero?.alive });
     document.exitPointerLock?.();
+  }
+
+  revealTitle() {
+    if (!this.select.root.classList.contains('hs-hidden')) this.select.reveal?.();
   }
 
   closeSelect() {

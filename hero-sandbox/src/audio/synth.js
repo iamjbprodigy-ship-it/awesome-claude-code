@@ -436,3 +436,35 @@ export const REACH = {
 };
 /** Sounds loud enough that the speed-of-sound delay is worth simulating. */
 export const DELAYED = new Set(['explosion', 'sonic_boom', 'crumble', 'smash', 'land_heavy', 'roar']);
+
+// ---------------------------------------------------------------- shared helpers for Music.js
+export { osc, filt, envGain, chain, drive, noise as noiseSource };
+
+/**
+ * Generated stereo impulse response for the convolution reverb: a few sparse early reflections
+ * (building faces) followed by an exponentially decaying, progressively darker noise tail.
+ *   seconds  tail length    decay  curve exponent (higher = faster fade)    early  early-reflection density
+ */
+export function makeImpulse(ctx, seconds = 2.2, decay = 3, early = 6) {
+  const sr = ctx.sampleRate || 44100;
+  const len = Math.max(1, Math.floor(sr * seconds));
+  const buf = ctx.createBuffer(2, len, sr);
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    let lp = 0;
+    for (let i = 0; i < len; i++) {
+      const x = i / len;
+      // tail gets darker over time (one-pole low-pass whose coefficient falls with time)
+      const a = 0.85 - 0.7 * x;
+      lp = lp + a * ((Math.random() * 2 - 1) - lp);
+      d[i] = lp * Math.pow(1 - x, decay) * (x < 0.004 ? x / 0.004 : 1);
+    }
+    // discrete early reflections (slightly different per ear for width)
+    for (let k = 0; k < early; k++) {
+      const t = 0.008 + Math.random() * 0.09;
+      const i = Math.floor(t * sr);
+      if (i < len) d[i] += (Math.random() < 0.5 ? -1 : 1) * (0.5 - t * 3);
+    }
+  }
+  return buf;
+}

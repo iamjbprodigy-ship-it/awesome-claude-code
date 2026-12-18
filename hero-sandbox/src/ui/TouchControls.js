@@ -6,6 +6,8 @@
  * Every touch is tracked by identifier, so move + look + several buttons work at the same time.
  * A1/A2 also act as look surfaces while held (drag the fire button to aim, like most mobile shooters).
  */
+import { icon, abilityIcon } from './icons.js';
+
 const R = 60; // joystick radius in CSS px (scaled by --u)
 const DEAD = 0.12;
 
@@ -57,17 +59,17 @@ export class TouchControls {
       b.style.setProperty('--x', pos.x);
       b.style.setProperty('--y', pos.y);
       b.style.setProperty('--s', pos.s);
-      b.innerHTML = '<div class="cd"></div><span class="ic"></span><span class="lb"></span><span class="cdt"></span>';
+      b.innerHTML = '<span class="rp"></span><div class="cd"></div><span class="ic"></span><span class="lb"></span><span class="cdt"></span>';
       b.setAttribute('aria-label', name);
       root.appendChild(b);
-      this.btns[name] = { el: b, ic: b.querySelector('.ic'), lb: b.querySelector('.lb'), cd: b.querySelector('.cd'), cdt: b.querySelector('.cdt') };
+      this.btns[name] = { el: b, ic: b.querySelector('.ic'), lb: b.querySelector('.lb'), cd: b.querySelector('.cd'), cdt: b.querySelector('.cdt'), rp: b.querySelector('.rp') };
       this._bindButton(name, b);
     }
-    this._setStatic('jump', '⤒', 'Jump');
-    this._setStatic('descend', '⤓', 'Down');
-    this._setStatic('sprint', '»', 'Sprint');
-    this._setStatic('interact', '✋', 'Grab');
-    this._setStatic('fly', '🜁', 'Fly');
+    this._setStatic('jump', 'jump', 'Jump');
+    this._setStatic('descend', 'descend', 'Down');
+    this._setStatic('sprint', 'sprint', 'Sprint');
+    this._setStatic('interact', 'hand', 'Grab');
+    this._setStatic('fly', 'fly', 'Fly');
     this.btns.fly.el.classList.add('toggle');
     this.btns.sprint.el.classList.add('toggle');
 
@@ -79,9 +81,14 @@ export class TouchControls {
     this._placeIdleStick();
   }
 
-  _setStatic(name, icon, label) {
-    this.btns[name].ic.textContent = icon;
-    this.btns[name].lb.textContent = label;
+  _setStatic(name, ic, label) {
+    this.btns[name].ic.innerHTML = icon(ic);
+    if (label != null) this.btns[name].lb.textContent = label;
+  }
+
+  /** Press feedback: a ring that pops out of the button (compositor-only animation, no layout). */
+  _ripple(b) {
+    b.rp?.animate?.([{ transform: 'scale(.55)', opacity: 0.85 }, { transform: 'scale(1.3)', opacity: 0 }], { duration: 340, easing: 'cubic-bezier(.2,.7,.3,1)' });
   }
 
   _u() {
@@ -218,6 +225,7 @@ export class TouchControls {
   _press(name) {
     const b = this.btns[name];
     b.el.classList.add('down');
+    this._ripple(b);
     if (name === 'sprint' && this.sprintLatched) {
       this._setSprintLatch(false);
       this._sprintConsumed = true;
@@ -276,7 +284,7 @@ export class TouchControls {
     names.forEach((n, i) => {
       const st = hero.abilityState?.[i];
       const b = this.btns[n];
-      b.ic.textContent = st?.icon ?? '•';
+      b.ic.innerHTML = abilityIcon(hero.powerSet?.abilities?.[i]?.id, st?.icon);
       b.lb.textContent = st?.label ?? n.toUpperCase();
       // shrink long single words so they fit on the round button instead of being cut
       const longest = Math.max(1, ...String(b.lb.textContent).split(/[\s-]+/).map((w) => w.length));
@@ -308,8 +316,8 @@ export class TouchControls {
       this.btns.descend.el.classList.toggle('hs-hidden', !flying);
       this.btns.jump.lb.textContent = flying ? 'Up' : 'Jump';
       this.btns.fly.el.classList.toggle('on', flying);
-      this.btns.fly.lb.textContent = flying ? 'Land' : 'Fly';
-      this.btns.sprint.lb.textContent = flying ? 'Boost' : 'Sprint';
+      this._setStatic('fly', flying ? 'land' : 'fly', flying ? 'Land' : 'Fly');
+      this._setStatic('sprint', flying ? 'boost' : 'sprint', flying ? 'Boost' : 'Sprint');
     }
     ['a1', 'a2', 'a3', 'a4'].forEach((n, i) => {
       const st = hero.abilityState?.[i];

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { GeoBuilder } from './GeoBuilder.js';
-import { C } from './layout.js';
+import { C, distToSeg } from './layout.js';
+import { NATURE, buildWaterGeometry } from './water.js';
 import { roadAtlas, pavingTexture, grassTexture, facadeTextures, ROAD_TILE, PAVE_TILE, GRASS_TILE } from './textures.js';
 import { makeRng } from './rng.js';
 
@@ -124,8 +125,12 @@ export function buildScenery(city, L, sky) {
   wall(-FAR, C.SHORE_Z, C.RIVER_X0, C.SHORE_Z, C.BED, 0);
   wall(C.RIVER_X1, C.SHORE_Z, FAR, C.SHORE_Z, C.BED, 0);
   wall(FAR, C.FAR_SHORE_Z, -FAR, C.FAR_SHORE_Z, C.BED, 0);
-  water.quadXZ(C.RIVER_X0, -FAR, C.RIVER_X1, C.SHORE_Z, C.WATER_LEVEL, 0xffffff);
-  water.quadXZ(-FAR, C.SHORE_Z, FAR, C.FAR_SHORE_Z, C.WATER_LEVEL, 0xffffff);
+  // medium/high: open water is a graded grid for the Gerstner vertex waves (built below)
+  const waveWater = q !== 'low';
+  if (!waveWater) {
+    water.quadXZ(C.RIVER_X0, -FAR, C.RIVER_X1, C.SHORE_Z, C.WATER_LEVEL, 0xffffff);
+    water.quadXZ(-FAR, C.SHORE_Z, FAR, C.FAR_SHORE_Z, C.WATER_LEVEL, 0xffffff);
+  }
 
   const land = (x0, x1, z0, z1, top, bottom, kind) =>
     physics.addStaticBox(new THREE.Vector3((x0 + x1) / 2, (top + bottom) / 2, (z0 + z1) / 2), new THREE.Vector3(x1 - x0, top - bottom, z1 - z0), ud(kind));
@@ -205,10 +210,19 @@ export function buildScenery(city, L, sky) {
   add(pave, mats.pave, 'paving', false, true);
   add(grass, mats.grass, 'grass', false, true);
   add(steel, mats.steel, 'bridges', true, true);
-  add(water, mats.water, 'water', false, false);
+  sky.waterMaterial?.userData?.setShore?.(L);
+  if (waveWater) {
+    const wm = new THREE.Mesh(buildWaterGeometry(q, FAR, water.pos), mats.water);
+    wm.name = 'water';
+    wm.userData.noAO = true; // displaced in the vertex shader: keep it out of the AO normal/depth prepass
+    wm.matrixAutoUpdate = false;
+    wm.updateMatrix();
+    group.add(wm);
+  } else add(water, mats.water, 'water', false, false);
 
   // ------------------------------------------------------------------ trees (instanced)
   buildTrees(city, L, group, physics, q, shadows);
+  buildGroundCover(city, L, group, q, shadows);
 
   // ------------------------------------------------------------------ distant skyline
   city.backdropMaterial = buildBackdrop(group, q);
@@ -286,8 +300,12 @@ function buildTrees(city, L, group, physics, q, shadows) {
   if (!n) return;
   const trunkGeo = new THREE.CylinderGeometry(0.16, 0.26, 3.2, 6).translate(0, 1.6, 0);
   const crownGeo = new THREE.IcosahedronGeometry(1, q === 'low' ? 0 : 1);
-  const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshLambertMaterial({ color: 0x5a4636 }), n);
-  const crowns = new THREE.InstancedMesh(crownGeo, new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }), n);
+  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x5a4636 });
+  const crownMat = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true });
+  applySway(trunkMat, 'tree');
+  applySway(crownMat, 'tree');
+  const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, n);
+  const crowns = new THREE.InstancedMesh(crownGeo, crownMat, n);
   const greens = [0x4d7a32, 0x5b8a3a, 0x3f6b2c, 0x6c9442, 0x4a7f45, 0x7a8f3a].map((h) => new THREE.Color(h));
   const m = new THREE.Matrix4(), qd = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3();
   const rng = makeRng(99);
@@ -301,6 +319,13 @@ function buildTrees(city, L, group, physics, q, shadows) {
     crowns.setColorAt(i, greens[Math.floor(t.hue * greens.length)]);
     physics.addStaticBox(new THREE.Vector3(t.x, 1.8 * s, t.z), new THREE.Vector3(0.45 * s, 3.6 * s, 0.45 * s), { userData: { type: 'ground', kind: 'tree' } });
   });
+  if (shadows) {
+    // shadows sway with the trees
+    const depth = new THREE.MeshDepthMaterial();
+    applySway(depth, 'tree');
+    trunks.customDepthMaterial = depth;
+    crowns.customDepthMaterial = depth;
+  }
   for (const im of [trunks, crowns]) {
     im.castShadow = shadows;
     im.receiveShadow = shadows;
@@ -364,4 +389,284 @@ function farBox(gb, x, z, w, h, d, rot, color) {
   const r = [[0.004, 0.004], [0.004, 0.004], [0.004, 0.004], [0.004, 0.004]];
   const t = corners.map((c) => ({ x: c.x, y: h, z: c.z }));
   gb.quad(t[0], t[1], t[2], t[3], color.clone().multiplyScalar(0.8), r);
+}
+
+// ---------------------------------------------------------------------------------------------- wind sway
+// One vertex patch shared by tree trunks/crowns (and their shadow depth material) and the ground cover.
+// Bend grows with height above the ground, phase comes from the instance position, strength from the
+// smoothed game.weather.wind in NATURE (advanced every frame by the water material's update).
+const SWAY_KINDS = {
+  tree: { bend: 'h * h * 0.0032', freq: '1.3' },
+  bush: { bend: 'h * h * 0.03', freq: '2.1' },
+  grass: { bend: 'h * 0.11', freq: '2.9' },
+};
+
+const swayHeader = (kind) => /* glsl */ `
+uniform vec3 uWind;
+uniform float uWindTime;
+vec3 swayOffset(vec3 wp, vec2 root) {
+  float s = length(uWind.xz);
+  vec2 dir = s > 0.001 ? uWind.xz / s : vec2(0.8, 0.6);
+  float k = s / (1.0 + 0.07 * s) + 0.35;
+  float t = uWindTime;
+  float ph = dot(root, vec2(0.173, 0.291));
+  float gust = 0.55 + 0.45 * sin(t * 0.9 + ph * 0.6) * sin(t * 0.37 + ph * 1.3);
+  float h = max(wp.y, 0.0);
+  float bend = ${SWAY_KINDS[kind].bend} * k;
+  vec2 off = dir * bend * (0.55 + 0.45 * gust + 0.22 * sin(t * ${SWAY_KINDS[kind].freq} + ph * 2.0));
+  off += vec2(-dir.y, dir.x) * (bend * 0.18 * sin(t * ${SWAY_KINDS[kind].freq} * 1.9 + ph * 3.0 + wp.y * 0.8));
+  return vec3(off.x, -0.5 * dot(off, off) / max(h, 0.3), off.y);
+}
+`;
+
+const swayProject = /* glsl */ `
+vec4 mvPosition = vec4( transformed, 1.0 );
+#ifdef USE_INSTANCING
+  mvPosition = instanceMatrix * mvPosition;
+  vec2 swayRoot = vec2( instanceMatrix[3][0], instanceMatrix[3][2] );
+#else
+  vec2 swayRoot = vec2( 0.0 );
+#endif
+vec4 swayW = modelMatrix * mvPosition;
+swayW.xyz += swayOffset( swayW.xyz, swayRoot );
+mvPosition = viewMatrix * swayW;
+gl_Position = projectionMatrix * mvPosition;
+`;
+
+const coverHeader = /* glsl */ `
+uniform float uCoverFar;
+#ifdef COVER_FLOWERS
+attribute float aFlower;
+attribute vec4 aBloom;
+#endif
+`;
+
+// shrink instances into the ground with camera distance (keeps the fragment cost local), hide unused flowers
+const coverBegin = /* glsl */ `
+#ifdef USE_INSTANCING
+{
+  float coverD = distance( vec2( instanceMatrix[3][0], instanceMatrix[3][2] ), cameraPosition.xz );
+  float coverK = 1.0 - smoothstep( uCoverFar * 0.7, uCoverFar, coverD );
+  #ifdef COVER_FLOWERS
+  if ( aFlower > 0.5 ) coverK *= aBloom.w;
+  #endif
+  transformed *= coverK;
+}
+#endif
+`;
+
+const coverColor = /* glsl */ `
+#if defined( COVER_FLOWERS ) && ( defined( USE_COLOR ) || defined( USE_INSTANCING_COLOR ) )
+  if ( aFlower > 0.5 ) vColor.rgb = aBloom.rgb;
+#endif
+`;
+
+/**
+ * Patches a built-in material (Lambert / Depth) with wind sway.
+ * opts.cover: distance fade (needs opts.coverFar uniform), opts.flowers: per-instance flower heads,
+ * opts.upNormals: keep the geometry's (upward) normals on back faces too (thin double-sided blades).
+ */
+function applySway(material, kind, opts = {}) {
+  const { cover = false, flowers = false, upNormals = false, coverFar = null } = opts;
+  if (flowers) material.defines = { ...(material.defines ?? {}), COVER_FLOWERS: '' };
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uWind = NATURE.uWind;
+    shader.uniforms.uWindTime = NATURE.uWindTime;
+    if (cover) shader.uniforms.uCoverFar = coverFar;
+    let v = shader.vertexShader.replace('#include <common>', `#include <common>\n${swayHeader(kind)}${cover ? coverHeader : ''}`);
+    if (cover) v = v.replace('#include <begin_vertex>', `#include <begin_vertex>\n${coverBegin}`);
+    if (flowers) v = v.replace('#include <color_vertex>', `#include <color_vertex>\n${coverColor}`);
+    shader.vertexShader = v.replace('#include <project_vertex>', swayProject);
+    if (upNormals)
+      shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>',
+        '#include <normal_fragment_begin>\n#ifndef FLAT_SHADED\n\tnormal = normalize( vNormal );\n#endif');
+  };
+  const key = `sway:${kind}:${+cover}${+flowers}${+upNormals}`;
+  material.customProgramCacheKey = () => key;
+  return material;
+}
+
+// ---------------------------------------------------------------------------------------------- ground cover
+/** Grass tuft: three tapered crossed blades + two flower heads (aFlower = 1, coloured per instance). */
+function tuftGeometry() {
+  const pos = [], col = [], flw = [];
+  const v = (x, y, z, c, fl) => {
+    pos.push(x, y, z);
+    col.push(c, c, c);
+    flw.push(fl);
+  };
+  for (let b = 0; b < 3; b++) {
+    const a = (b * Math.PI) / 3 + 0.35;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const w0 = 0.24, w1 = 0.03, h = 0.5 + (b % 2) * 0.16;
+    const lx = 0.1 * Math.cos(a * 2.3 + 1), lz = 0.1 * Math.sin(a * 1.7 + 2);
+    const lo = 0.5, hi = 1.0;
+    v(-ca * w0, 0, -sa * w0, lo, 0); v(ca * w0, 0, sa * w0, lo, 0); v(ca * w1 + lx, h, sa * w1 + lz, hi, 0);
+    v(-ca * w0, 0, -sa * w0, lo, 0); v(ca * w1 + lx, h, sa * w1 + lz, hi, 0); v(-ca * w1 + lx, h, -sa * w1 + lz, hi, 0);
+  }
+  // flower heads: little pyramids above the blades
+  for (const [fx, fz, fh] of [[0.07, 0.04, 0.62], [-0.08, -0.06, 0.52]]) {
+    const r = 0.075, top = [fx, fh + 0.05, fz];
+    const ring = [0, 1, 2].map((i) => [fx + r * Math.cos(i * 2.094), fh, fz + r * Math.sin(i * 2.094)]);
+    for (let i = 0; i < 3; i++) {
+      const p = ring[i], q = ring[(i + 1) % 3];
+      v(p[0], p[1], p[2], 1, 1); v(q[0], q[1], q[2], 1, 1); v(top[0], top[1], top[2], 1, 1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  const nor = new Float32Array(pos.length);
+  for (let i = 1; i < nor.length; i += 3) nor[i] = 1; // soft, uniform lighting for thin blades
+  g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute('aFlower', new THREE.Float32BufferAttribute(flw, 1));
+  return g;
+}
+
+function bushGeometry() {
+  const a = new THREE.IcosahedronGeometry(1, 0).scale(1, 0.75, 1).translate(0, 0.55, 0);
+  const b = new THREE.IcosahedronGeometry(0.7, 0).scale(1, 0.8, 1).translate(0.65, 0.45, 0.25);
+  const g = new GeoBuilder();
+  g.addGeometry(a, new THREE.Matrix4(), 0xffffff);
+  g.addGeometry(b, new THREE.Matrix4(), 0xffffff);
+  const geo = g.build();
+  geo.deleteAttribute('uv');
+  geo.deleteAttribute('color');
+  return geo;
+}
+
+function buildGroundCover(city, L, group, q, shadows) {
+  if (q === 'low') return;
+  const high = q === 'high';
+  const rng = makeRng(7331);
+  const park = L.cells.find((c) => c.district === 'park' && !c.thin);
+  const SW = C.SIDEWALK;
+  const areas = []; // [x0, z0, x1, z1, kind]
+  if (park) areas.push([park.x0 + SW + 0.8, park.z0 + SW + 0.8, park.x1 - SW - 0.8, park.z1 - SW - 0.8, 'park']);
+  if (high) {
+    const H = C.HALF, o0 = H + 6, o1 = H + 85;
+    areas.push([-o1, -o1, -o0, C.SHORE_Z - 4, 'field']); // west
+    areas.push([o0, -o1, o1, C.SHORE_Z - 4, 'field']); // east
+    areas.push([-o0, -o1, C.RIVER_X0 - 4, -o0, 'field']); // north (west of river)
+    areas.push([C.RIVER_X1 + 4, -o1, o0, -o0, 'field']); // north (east of river)
+  }
+  if (!areas.length) return;
+  const plaza = L.parkPlaza;
+  // tree lookup grid (8 m cells) so placement stays O(n)
+  const tg = new Map();
+  for (const t of L.trees) {
+    const k = `${Math.floor(t.x / 8)},${Math.floor(t.z / 8)}`;
+    if (!tg.has(k)) tg.set(k, []);
+    tg.get(k).push(t);
+  }
+  const nearTree = (x, z, r) => {
+    const cx = Math.floor(x / 8), cz = Math.floor(z / 8);
+    for (let i = -1; i <= 1; i++)
+      for (let j = -1; j <= 1; j++) {
+        const arr = tg.get(`${cx + i},${cz + j}`);
+        if (arr) for (const t of arr) if (Math.hypot(t.x - x, t.z - z) < r * t.s) return true;
+      }
+    return false;
+  };
+  const pathDist = (x, z) => {
+    let d = Infinity;
+    for (const p of L.parkPaths) d = Math.min(d, distToSeg(x, z, p.a, p.b) - p.width / 2);
+    if (plaza) d = Math.min(d, Math.hypot(x - plaza.x, z - plaza.z) - plaza.r);
+    return d;
+  };
+  const free = (x, z, kind, clear) => {
+    if (kind === 'park' && pathDist(x, z) < clear) return false;
+    return !nearTree(x, z, kind === 'park' ? 0.9 : 0.7);
+  };
+  const areaOf = (a) => (a[2] - a[0]) * (a[3] - a[1]);
+  const total = areas.reduce((s, a) => s + areaOf(a) * (a[4] === 'park' ? 1 : 0.18), 0);
+  const pick = () => {
+    let r = rng() * total;
+    for (const a of areas) {
+      r -= areaOf(a) * (a[4] === 'park' ? 1 : 0.18);
+      if (r <= 0) return a;
+    }
+    return areas[areas.length - 1];
+  };
+  // smooth "meadow" field: clusters of flowers / denser grass
+  const meadow = (x, z) => 0.5 + 0.25 * Math.sin(x * 0.11 + Math.sin(z * 0.07) * 2) + 0.25 * Math.sin(z * 0.09 - x * 0.04 + 1.3);
+
+  // ---------------------------------------------------------------- grass tufts + flowers (one draw call)
+  const nGrass = high ? 4500 : 1600;
+  const grassMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+  const coverFar = { value: high ? 140 : 95 };
+  applySway(grassMat, 'grass', { cover: true, flowers: true, upNormals: true, coverFar });
+  const tuft = tuftGeometry();
+  const grass = new THREE.InstancedMesh(tuft, grassMat, nGrass);
+  const bloom = new Float32Array(nGrass * 4);
+  const greens = [0x5f8a3a, 0x6f9440, 0x557f35, 0x7b9a45, 0x8a9a4a].map((h) => new THREE.Color(h));
+  const dry = new THREE.Color(0xa39a5a);
+  const flowerCols = [0xf4f1e6, 0xf5d142, 0xe86aa8, 0x9a78e0, 0xef6a4a, 0xf7a3c4].map((h) => new THREE.Color(h));
+  const m = new THREE.Matrix4(), qd = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3(), c = new THREE.Color();
+  let gi = 0;
+  for (let tries = 0; gi < nGrass && tries < nGrass * 6; tries++) {
+    const a = pick();
+    const x = a[0] + rng() * (a[2] - a[0]), z = a[1] + rng() * (a[3] - a[1]);
+    const md = meadow(x, z);
+    if (rng() > 0.35 + md * 0.65) continue;
+    if (!free(x, z, a[4], 0.35)) continue;
+    const s = 0.75 + rng() * 0.6 + md * 0.25;
+    qd.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, rng() * Math.PI * 2);
+    m.compose(p.set(x, 0, z), qd, sc.set(s * (0.9 + rng() * 0.3), s * (0.8 + rng() * 0.5), s * (0.9 + rng() * 0.3)));
+    grass.setMatrixAt(gi, m);
+    c.copy(greens[Math.floor(rng() * greens.length)]);
+    if (a[4] === 'field') c.lerp(dry, 0.25 + rng() * 0.3);
+    grass.setColorAt(gi, c);
+    const flowering = rng() < (md > 0.62 ? 0.55 : 0.08);
+    const fc = flowerCols[Math.floor((md * 3.7 + rng() * 0.6) * flowerCols.length) % flowerCols.length];
+    bloom.set([fc.r, fc.g, fc.b, flowering ? 1 : 0], gi * 4);
+    gi++;
+  }
+  grass.count = gi;
+  tuft.setAttribute('aBloom', new THREE.InstancedBufferAttribute(bloom, 4));
+  grass.name = 'ground-cover-grass';
+  grass.userData.noAO = true; // vertex-faded / hidden flowers would ghost in the AO prepass
+  grass.receiveShadow = shadows;
+  grass.castShadow = false;
+  grass.instanceMatrix.needsUpdate = true;
+  if (grass.instanceColor) grass.instanceColor.needsUpdate = true;
+  grass.computeBoundingSphere();
+  grass.matrixAutoUpdate = false;
+  if (gi) group.add(grass);
+
+  // ---------------------------------------------------------------- bushes (one draw call)
+  const nBush = high ? 230 : 70;
+  const bushMat = new THREE.MeshLambertMaterial({ flatShading: true });
+  applySway(bushMat, 'bush', { cover: true, coverFar: { value: high ? 260 : 180 } });
+  const bushes = new THREE.InstancedMesh(bushGeometry(), bushMat, nBush);
+  const bushGreens = [0x3f6a2c, 0x4a7632, 0x355f2a, 0x56803a, 0x5a6e2e].map((h) => new THREE.Color(h));
+  let bi = 0;
+  for (let tries = 0; bi < nBush && tries < nBush * 25; tries++) {
+    const a = pick();
+    const x = a[0] + rng() * (a[2] - a[0]), z = a[1] + rng() * (a[3] - a[1]);
+    if (a[4] === 'park') {
+      // park bushes line the paths and ring the plaza
+      const d = pathDist(x, z);
+      if (d < 1.4 || (d > 4.5 && rng() > 0.15)) continue;
+    }
+    if (!free(x, z, a[4], 1.4) || nearTree(x, z, 1.6)) continue;
+    const s = 0.55 + rng() * 0.7;
+    qd.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, rng() * Math.PI * 2);
+    m.compose(p.set(x, 0, z), qd, sc.set(s * (0.9 + rng() * 0.4), s * (0.8 + rng() * 0.4), s * (0.9 + rng() * 0.4)));
+    bushes.setMatrixAt(bi, m);
+    c.copy(bushGreens[Math.floor(rng() * bushGreens.length)]).multiplyScalar(0.9 + rng() * 0.2);
+    bushes.setColorAt(bi, c);
+    bi++;
+  }
+  bushes.count = bi;
+  bushes.name = 'ground-cover-bushes';
+  bushes.userData.noAO = true;
+  bushes.receiveShadow = shadows;
+  bushes.castShadow = false;
+  bushes.instanceMatrix.needsUpdate = true;
+  if (bushes.instanceColor) bushes.instanceColor.needsUpdate = true;
+  bushes.computeBoundingSphere();
+  bushes.matrixAutoUpdate = false;
+  if (bi) group.add(bushes);
+  city.groundCover = { grass, bushes, coverFar };
 }

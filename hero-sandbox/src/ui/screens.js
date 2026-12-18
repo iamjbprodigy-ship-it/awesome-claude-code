@@ -1,3 +1,5 @@
+import { icon } from './icons.js';
+
 /** Title / character select, pause menu, defeat screen. */
 const el = (tag, cls, html) => {
   const e = document.createElement(tag);
@@ -28,10 +30,10 @@ export class SelectScreen {
     head.appendChild(el('div', 'hs-logo hs-display hs-ink', 'HERO <b>SANDBOX</b>'));
     head.appendChild(el('div', 'hs-sub hs-display', 'Choose your power'));
     head.appendChild(el('div', 'hs-spacer'));
-    this.backBtn = head.appendChild(el('button', 'hs-iconbtn hs-hidden', '✕'));
+    this.backBtn = head.appendChild(el('button', 'hs-iconbtn hs-hidden', icon('close')));
     this.backBtn.setAttribute('aria-label', 'Back to game');
     this.backBtn.addEventListener('click', () => { this.ui.click(); this.ui.closeSelect(); });
-    const gear = head.appendChild(el('button', 'hs-iconbtn', '⚙'));
+    const gear = head.appendChild(el('button', 'hs-iconbtn', icon('gear')));
     gear.setAttribute('aria-label', 'Settings');
     gear.addEventListener('click', () => { this.ui.click(); this.ui.openPause({ fromTitle: true }); });
 
@@ -93,6 +95,15 @@ export class SelectScreen {
     this.backBtn.classList.toggle('hs-hidden', !canGoBack);
     if (v) this.select(this.game.hero?.powerSet.constructor.id ?? this.selected);
   }
+
+  /** Entrance after the splash fades: cards deal in one by one (CSS, compositor-only). */
+  reveal() {
+    const r = this.root;
+    r.classList.remove('hs-enter');
+    void r.offsetWidth; // restart animations (one-off)
+    r.classList.add('hs-enter');
+    setTimeout(() => r.classList.remove('hs-enter'), 1200);
+  }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -107,9 +118,10 @@ export class PauseMenu {
 
     const left = panel.appendChild(el('div', 'hs-col'));
     this.title = left.appendChild(el('h2', 'hs-display', 'Paused'));
-    this.resumeBtn = this._btn(left, 'Resume', 'primary', () => ui.closePause());
-    this.switchBtn = this._btn(left, 'Switch Hero', '', () => ui.openSelect());
-    this._btn(left, 'Fullscreen', '', () => ui.toggleFullscreen());
+    this.statsEl = left.appendChild(el('div', 'hs-pstats'));
+    this.resumeBtn = this._btn(left, 'Resume', 'primary', () => ui.closePause(), 'play');
+    this.switchBtn = this._btn(left, 'Switch Hero', '', () => ui.openSelect(), 'swap');
+    this._btn(left, 'Fullscreen', '', () => ui.toggleFullscreen(), 'full');
     left.appendChild(el('div', 'hs-note', 'Tip: drag the attack button to aim while firing.'));
 
     const right = panel.appendChild(el('div', 'hs-col'));
@@ -118,29 +130,80 @@ export class PauseMenu {
     const q = this._row(right, 'Graphics');
     const seg = q.appendChild(el('div', 'hs-seg'));
     this.qBtns = {};
-    for (const lv of ['low', 'medium', 'high']) {
-      const b = seg.appendChild(el('button', '', lv[0].toUpperCase() + lv.slice(1)));
-      b.addEventListener('click', () => {
-        if (lv === this.game.quality) return;
-        ui.click();
-        s.quality = lv;
-        ui.save();
-        const u = new URL(location.href);
-        u.searchParams.set('q', lv);
-        location.replace(u.toString());
-      });
+    for (const lv of ['auto', 'low', 'medium', 'high']) {
+      const b = seg.appendChild(el('button', '', lv === 'medium' ? 'Med' : lv[0].toUpperCase() + lv.slice(1)));
+      b.addEventListener('click', () => this._setQuality(lv));
       this.qBtns[lv] = b;
     }
+    this.qNote = right.appendChild(el('div', 'hs-note hs-qnote'));
 
     this.sens = this._slider(right, 'Look sensitivity', 0.3, 2.5, 0.05, s.sensitivity, (v) => { s.sensitivity = v; ui.applySettings(); });
     this.vol = this._slider(right, 'Sound volume', 0, 1, 0.01, s.volume, (v) => { s.volume = v; ui.applySettings(); });
     this._switch(right, 'Invert look Y', 'invertY');
     this._switch(right, 'Haptics', 'haptics');
-    this._switch(right, 'Show FPS', 'showFps');
+    this._switch(right, 'Performance stats', 'showFps');
   }
 
-  _btn(parent, label, cls, fn) {
-    const b = parent.appendChild(el('button', 'hs-mbtn hs-display ' + cls, label));
+  /** 'auto' | 'low' | 'medium' | 'high'. Applied live through game.perf when available (keeps progress), else reload. */
+  _setQuality(lv) {
+    const ui = this.ui;
+    const s = ui.settings;
+    const g = this.game;
+    ui.click();
+    if (lv === 'auto') {
+      if (s.autoQuality && !s.quality) return;
+      s.autoQuality = true;
+      s.quality = null; // next launch picks for the device again
+      try {
+        const u = new URL(location.href);
+        u.searchParams.delete('q');
+        history.replaceState(history.state, '', u);
+      } catch {
+        /* ignore */
+      }
+      if (g.perf) {
+        g.perf.autoQuality = true;
+        g.perf.steppedDown = false;
+      }
+      ui.save();
+      this._syncQuality();
+      return;
+    }
+    s.autoQuality = false;
+    if (g.perf) g.perf.autoQuality = false;
+    if (lv === g.quality) {
+      s.quality = lv;
+      ui.save();
+      this._syncQuality();
+      return;
+    }
+    if (g.perf?.setQuality) {
+      g.perf.setQuality(lv, { auto: false }); // also persists s.quality
+      ui.save();
+      this._syncQuality();
+      return;
+    }
+    s.quality = lv;
+    ui.save();
+    const u = new URL(location.href);
+    u.searchParams.set('q', lv);
+    location.replace(u.toString());
+  }
+
+  _syncQuality() {
+    const s = this.ui.settings;
+    const cur = this.game.quality;
+    const auto = s.autoQuality !== false;
+    for (const [lv, b] of Object.entries(this.qBtns)) {
+      b.classList.toggle('on', lv === 'auto' ? auto : !auto && lv === cur);
+      b.classList.toggle('cur', auto && lv === cur);
+    }
+    const name = cur ? cur[0].toUpperCase() + cur.slice(1) : '';
+    this.qNote.textContent = auto ? `Auto: running at ${name}. Lowers itself if frames drop.` : `Fixed at ${name}. Shadows and anti-aliasing update on next launch.`;
+  }
+
+  _btn(parent, label, cls, fn, ic) {
+    const b = parent.appendChild(el('button', 'hs-mbtn hs-display ' + cls, `${ic ? icon(ic) : ''}<span>${esc(label)}</span>`));
     b.addEventListener('click', () => { this.ui.click(); fn(); });
     return b;
   }
@@ -181,9 +244,18 @@ export class PauseMenu {
     this.root.classList.toggle('hs-hidden', !v);
     if (!v) return;
     this.title.textContent = fromTitle ? 'Options' : 'Paused';
-    this.resumeBtn.textContent = fromTitle ? 'Back' : 'Resume';
+    this.resumeBtn.lastChild.textContent = fromTitle ? 'Back' : 'Resume';
     this.switchBtn.classList.toggle('hs-hidden', fromTitle);
-    for (const [lv, b] of Object.entries(this.qBtns)) b.classList.toggle('on', lv === this.game.quality);
+    this._syncQuality();
+    const g = this.game;
+    const hs = g.heroStats;
+    this.statsEl.classList.toggle('hs-hidden', fromTitle || !g.progress);
+    if (!fromTitle && g.progress) {
+      const parts = [`Level ${g.level ?? 1}`, `${g.xp ?? 0}/${g.progress.xpToNext?.() ?? '?'} XP`];
+      if (hs) parts.push(`${hs.missions ?? 0} incidents`, `${hs.defeated ?? 0} defeated`);
+      if ((g.chaos ?? 0) >= 1) parts.push(`chaos ${Math.round(g.chaos)}%`);
+      this.statsEl.textContent = parts.join(' · ');
+    }
     this.sens.value = this.ui.settings.sensitivity;
     this.vol.value = this.ui.settings.volume;
     this.syncs?.forEach((f) => f());
