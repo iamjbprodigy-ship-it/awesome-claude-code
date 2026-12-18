@@ -11,6 +11,7 @@ import { NPCManager } from '../npc/NPCManager.js';
 import { UI } from '../ui/UI.js';
 import { Hero } from '../player/Hero.js';
 import { POWER_SETS } from '../powers/index.js';
+import { RenderPipeline } from '../render/RenderPipeline.js';
 
 /**
  * Root object. Everything receives `game` and reaches siblings through it:
@@ -64,6 +65,8 @@ export class Game {
     this.npcs.init();
     this.ui = new UI(this);
     this.ui.init();
+    this.renderPipeline = new RenderPipeline(this);
+    this.renderPipeline.init();
 
     addEventListener('resize', () => this.resize());
     this.resize();
@@ -73,6 +76,7 @@ export class Game {
     this.camera.aspect = innerWidth / innerHeight;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(innerWidth, innerHeight, false);
+    this.renderPipeline?.resize(innerWidth, innerHeight);
   }
 
   /** Spawn (or swap to) the hero with the given power set id. */
@@ -138,6 +142,25 @@ export class Game {
     return hit;
   }
 
+  /**
+   * Shared hit-stop: freeze the world briefly (hero keeps real time). Overlapping requests extend, never fight.
+   * Powers should use this instead of writing timeScale directly (except speedster slow-mo, which owns timeScale while held).
+   */
+  hitStop(seconds = 0.07, scale = 0.05) {
+    this._hitStopUntil = Math.max(this._hitStopUntil ?? 0, this.time + seconds);
+    this._hitStopScale = Math.min(this._hitStopActive ? this._hitStopScale : 1, scale);
+    if (!this._hitStopActive) this._hitStopPrev = this.timeScale;
+    this._hitStopActive = true;
+    this.timeScale = this._hitStopScale;
+  }
+
+  _updateHitStop() {
+    if (this._hitStopActive && this.time >= this._hitStopUntil) {
+      this._hitStopActive = false;
+      this.timeScale = this._hitStopPrev ?? 1;
+    }
+  }
+
   // ---------------------------------------------------------------------------
 
   start() {
@@ -153,6 +176,7 @@ export class Game {
     if (this.input.pressed('pause')) this.ui.togglePause?.();
     if (!this.paused) {
       this.time += dt;
+      this._updateHitStop();
       const wdt = dt * this.timeScale;
       this.hero?.update(dt);
       this.npcs.update(wdt);
@@ -165,7 +189,7 @@ export class Game {
     this.audio.update(dt);
     this.ui.update(dt);
     this.input.endFrame();
-    this.renderer.render(this.scene, this.camera);
+    this.renderPipeline.render(dt);
   }
 }
 

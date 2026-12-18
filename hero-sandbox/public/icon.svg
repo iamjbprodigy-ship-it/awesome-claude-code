@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="70%">
+      <stop offset="0" stop-color="#2a3d8f"/><stop offset=".65" stop-color="#121a3d"/><stop offset="1" stop-color="#0b0f1a"/>
+    </radialGradient>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="2.6" fill="#ffffff" opacity=".08"/></pattern>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="112" fill="url(#dots)"/>
+  <!-- comic burst -->
+  <polygon fill="#ff3b3b" stroke="#0b0d14" stroke-width="12" stroke-linejoin="round"
+    points="256,52 294,150 392,92 362,198 470,214 376,278 438,372 330,352 316,462 256,378 196,462 182,352 74,372 136,278 42,214 150,198 120,92 218,150"/>
+  <!-- shield emblem -->
+  <path fill="#ffd21f" stroke="#0b0d14" stroke-width="14" stroke-linejoin="round" d="M256 140 L352 176 L340 290 Q320 362 256 398 Q192 362 172 290 L160 176 Z"/>
+  <!-- bolt / H mark -->
+  <path fill="#0b0d14" d="M270 178 L206 284 L250 284 L232 364 L310 250 L264 250 L290 178 Z"/>
+</svg>

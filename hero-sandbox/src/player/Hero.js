@@ -44,6 +44,7 @@ export class Hero {
     this.invulnerable = false;
     this.ghost = false;
     this.moveOverride = null;
+    this.faceAim = false; // powers set true to keep the body turned toward the camera aim
     this.airTime = 0;
     this.lastHitTime = 0;
 
@@ -248,7 +249,7 @@ export class Hero {
     const hv = Math.hypot(this.velocity.x, this.velocity.z);
     if (this.flying && this.velocity.lengthSq() > 4) this.facing = Math.atan2(this.velocity.x, this.velocity.z);
     else if (hv > 0.5) this.facing = Math.atan2(this.velocity.x, this.velocity.z);
-    if (input.down('a1') || input.down('a2')) this.facing = this.game.cameraRig.yaw + Math.PI; // face aim while attacking
+    if (this.faceAim || input.down('a1') || input.down('a2') || this.abilityState.some((a) => a.active)) this.facing = this.game.cameraRig.yaw + Math.PI; // face aim while attacking
     const g = this.model.group;
     g.position.copy(this.position);
     let dy = this.facing - g.rotation.y;
