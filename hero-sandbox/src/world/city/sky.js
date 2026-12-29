@@ -1,9 +1,14 @@
 import * as THREE from 'three';
+import { loadTexture, loadHDR } from '../../core/Assets.js';
 
 /**
  * Sky dome (scattering-style gradient, sun + halo, drifting procedural clouds, moon, twinkling stars,
  * lightning glow), height fog, hemisphere/sun lights that follow the sky, and an occasionally refreshed
  * PMREM environment map (so glass/metal materials of other systems reflect the current sky).
+ *
+ * By day and at sunset the dome and the environment map use photo skies from public/assets/surfaces
+ * (tonemapped panorama for the visible dome, HDRI for lighting), rotated so their sun sits at the game's
+ * sun azimuth; night, overcast and failed loads use the procedural sky.
  *
  * Weather (src/world/Weather.js) feeds clouds / rain / lightning through setWeather() and the
  * uCloudOffset uniform. Time of day is driven by City (city.timeOfDay, dayLength, daySpeed, setTimeOfDay).
@@ -35,7 +40,7 @@ if (!THREE.ShaderChunk.__heightFog) {
 	varying vec3 vFogWorldRel;
 	#ifndef HFOG_K
 		#define HFOG_K 0.022
-		#define HFOG_DENSITY 1.0
+		#define HFOG_DENSITY 0.4
 	#endif
 	#ifdef FOG_EXP2
 		uniform float fogDensity;
@@ -93,6 +98,12 @@ uniform vec2 uCloudOffset;
 uniform float uOvercast;
 uniform float uFlash;
 uniform vec3 uFlashDir;
+uniform sampler2D uPhotoDay;
+uniform sampler2D uPhotoSunset;
+uniform float uDayMix;
+uniform float uSunsetMix;
+uniform float uDayRot;
+uniform float uSunsetRot;
 #ifdef USE_FOG
 uniform vec3 fogColor;
 #endif
@@ -127,6 +138,20 @@ float skyFbm(vec2 p) {
     a *= 0.5;
   }
   return s;
+}
+
+// ENV: full HDR equirect (linear, sun clamped: the directional light is the sun).
+// Dome: upper hemisphere of the tonemapped panorama.
+vec3 photoSky(sampler2D map, vec3 d, float rot) {
+  float u = (atan(d.z, d.x) + rot) * RECIPROCAL_PI2 + 0.5;
+#ifdef ENV
+  float v = asin(clamp(d.y, -1.0, 1.0)) * RECIPROCAL_PI + 0.5;
+  return min(texture2D(map, vec2(u, v)).rgb, vec3(5.0));
+#else
+  float v = clamp(asin(clamp(d.y, 0.0, 1.0)) / (0.5 * PI), 0.004, 0.996);
+  vec3 c = texture2D(map, vec2(u, v)).rgb;
+  return c * (0.9 + 0.35 * c); // bright clouds keep some punch through tone mapping
+#endif
 }
 
 void main() {
@@ -185,9 +210,18 @@ void main() {
   }
 #endif
 
+  // photo skies replace the gradient + procedural clouds by day / at sunset (not when overcast)
+  float clear = 1.0 - uOvercast;
+  float pd = uDayMix * clear;
+  float ps = uSunsetMix * clear;
+  if (pd > 0.001) col = mix(col, photoSky(uPhotoDay, d, uDayRot) * DAY_GAIN, pd);
+  if (ps > 0.001) col = mix(col, photoSky(uPhotoSunset, d, uSunsetRot) * SUNSET_GAIN, ps);
+  float photoK = max(pd, ps);
+  cloudA *= 1.0 - photoK;
+
   // sun halo + disc, hidden behind clouds
   float vis = 1.0 - cloudA;
-  col += uSunColor * halo * (0.35 + 0.65 * vis);
+  col += uSunColor * halo * (0.35 + 0.65 * vis) * (1.0 - 0.6 * photoK);
   float disc = smoothstep(0.99935, 0.99968, mu);
   col += uSunColor * disc * 12.0 * (1.0 - uNight * 0.9) * vis * (1.0 - uOvercast * 0.8);
 
@@ -220,14 +254,15 @@ void main() {
   col = mix(col, cloudCol, cloudA * 0.94);
 
 #ifdef ENV
-  col = h < 0.0 ? mix(uHorizon, uGround, 1.0 - smoothstep(-0.15, 0.0, h)) : col;
+  // below the horizon: the city ground bounce instead of the panorama's lower half
+  if (h < 0.0) col = mix(uHorizon, uGround, smoothstep(0.0, 0.15, -h));
 #endif
   gl_FragColor = vec4(col, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 #if defined(USE_FOG) && !defined(ENV)
   // blend into the exact fog colour at/below the horizon so fogged geometry meets the sky seamlessly
-  float fh = 1.0 - smoothstep(-0.02, 0.16, h);
+  float fh = 1.0 - smoothstep(-0.01, 0.09, h);
   gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, fh);
 #endif
 }`;
@@ -236,12 +271,14 @@ const lerpC = (out, a, b, t) => out.copy(a).lerp(b, t);
 const C = (h) => new THREE.Color(h);
 const PAL = {
   zenithNight: C(0x02050d), zenithTwilight: C(0x23305c), zenithDay: C(0x2463b8),
-  horizonNight: C(0x0a1222), horizonTwilight: C(0x3a3f6e), horizonDay: C(0xbcd4ec), horizonSunset: C(0xff9450),
-  fogNight: C(0x0a1120), fogDay: C(0xb2c8dd), fogSunset: C(0xdc9a76), fogRain: C(0x7e8894),
-  sunLow: C(0xff7a38), sunMid: C(0xffc58a), sunHigh: C(0xfff4e4), moon: C(0x8ea6e8),
+  horizonNight: C(0x0a1222), horizonTwilight: C(0x3a3f6e), horizonDay: C(0xaecbea), horizonSunset: C(0xff9450),
+  fogNight: C(0x0a1120), fogDay: C(0x9fb6d2), fogSunset: C(0xdc9a76), fogRain: C(0x7e8894),
+  sunLow: C(0xff7a38), sunMid: C(0xffc58a), sunHigh: C(0xfff0da), moon: C(0x8ea6e8),
   hemiSkyDay: C(0xd6e8ff), hemiSkyNight: C(0x4a5a8a), hemiGroundDay: C(0x5b544a), hemiGroundNight: C(0x1a1a22),
   ground: C(0x4b4842), glow: C(0xff7a30), white: C(0xffffff),
 };
+// azimuth of the sun in each panorama (radians, atan(z, x) in three's equirect convention)
+const PHOTO_SUN_AZ = { day: 0.597, sunset: 0.66 };
 const lumOf = (c) => c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
 
 export class SkySystem {
@@ -263,11 +300,21 @@ export class SkySystem {
       uOvercast: { value: 0 },
       uFlash: { value: 0 },
       uFlashDir: { value: new THREE.Vector3(0, 1, 0) },
+      uDayMix: { value: 0 },
+      uSunsetMix: { value: 0 },
+      uDayRot: { value: 0 },
+      uSunsetRot: { value: 0 },
     };
-    const defines = { CLOUD_OCT: q === 'high' ? 5 : q === 'medium' ? 4 : 3 };
+    const defines = { CLOUD_OCT: q === 'high' ? 5 : q === 'medium' ? 4 : 3, DAY_GAIN: '1.0', SUNSET_GAIN: '1.0' };
+    // separate textures for the dome (sharp LDR) and the environment bake (HDR)
+    const blank = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+    blank.needsUpdate = true;
+    const domePhotos = { uPhotoDay: { value: blank }, uPhotoSunset: { value: blank } };
+    const envPhotos = { uPhotoDay: { value: blank }, uPhotoSunset: { value: blank } };
+    this.hasPhoto = { day: false, sunset: false };
     const fogU = THREE.UniformsUtils.clone(THREE.UniformsLib.fog);
     this.material = new THREE.ShaderMaterial({
-      uniforms: { ...this.uniforms, ...fogU },
+      uniforms: { ...this.uniforms, ...domePhotos, ...fogU },
       vertexShader: skyVert,
       fragmentShader: skyFrag,
       defines,
@@ -284,15 +331,17 @@ export class SkySystem {
     this.envEnabled = true;
     this.envScene = new THREE.Scene();
     const envMat = new THREE.ShaderMaterial({
-      uniforms: this.uniforms,
+      uniforms: { ...this.uniforms, ...envPhotos },
       vertexShader: skyVert.replace('gl_Position = p.xyww;', 'gl_Position = p;'),
       fragmentShader: skyFrag,
       side: THREE.BackSide,
       depthWrite: false,
-      defines: { ...defines, ENV: '' },
+      // the sunset HDRI is far brighter than the day one
+      defines: { ...defines, ENV: '', DAY_GAIN: '1.25', SUNSET_GAIN: '0.45' },
     });
     this.envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 24, 12), envMat));
     this.pmrem = new THREE.PMREMGenerator(game.renderer);
+    this._loadPhotos(domePhotos, envPhotos);
     this.envRT = null;
     this.lastEnvT = -1;
     this.envEvery = q === 'low' ? 0.05 : 0.02; // legacy (fraction of a day); refresh is now angle based
@@ -322,8 +371,8 @@ export class SkySystem {
       this.sun.shadow.bias = -0.0004;
       this.sun.shadow.normalBias = 0.04;
     }
-    this.fogNear = 120;
-    this.fogFar = q === 'high' ? 1500 : q === 'medium' ? 1250 : 1000;
+    this.fogNear = 260;
+    this.fogFar = q === 'high' ? 1700 : q === 'medium' ? 1450 : 1150;
 
     // weather inputs (Weather calls setWeather() every frame)
     this.cloudCover = 0.32;
@@ -342,6 +391,23 @@ export class SkySystem {
     this._fwd = new THREE.Vector3();
     this._c1 = new THREE.Color();
     this._c2 = new THREE.Color();
+  }
+
+  _loadPhotos(dome, env) {
+    for (const [name, key] of [['day', 'uPhotoDay'], ['sunset', 'uPhotoSunset']]) {
+      Promise.all([loadTexture(`surfaces/sky_${name}.webp`, { color: true }), loadHDR(`surfaces/sky_${name}.hdr`)]).then(
+        ([ldr, hdr]) => {
+          if (!ldr || !hdr) return; // keep the procedural sky
+          ldr.generateMipmaps = false; // no seam where the azimuth wraps
+          ldr.minFilter = THREE.LinearFilter;
+          hdr.wrapS = THREE.RepeatWrapping;
+          dome[key].value = ldr;
+          env[key].value = hdr;
+          this.hasPhoto[name] = true;
+          this._envSun.set(0, -2, 0); // re-bake on the next frame
+        },
+      );
+    }
   }
 
   addTo(scene) {
@@ -420,13 +486,13 @@ export class SkySystem {
     if (e > -0.03) {
       this.lightDir.copy(s);
       this.sun.color.copy(sc);
-      this.sun.intensity = 2.8 * ss(e, -0.03, 0.18) * (1 - 0.7 * oc);
+      this.sun.intensity = 3.7 * ss(e, -0.03, 0.18) * (1 - 0.7 * oc);
     } else {
       this.lightDir.copy(s).negate();
       this.lightDir.y = Math.max(this.lightDir.y, 0.25);
       this.lightDir.normalize();
       this.sun.color.copy(PAL.moon);
-      this.sun.intensity = 0.55 * ss(-e, 0.03, 0.2) * (1 - 0.6 * oc);
+      this.sun.intensity = 1.0 * ss(-e, 0.03, 0.2) * (1 - 0.6 * oc);
     }
 
     // sky light: hue from the actual sky gradient (half-desaturated), brightness from the day/night palette
@@ -441,8 +507,16 @@ export class SkySystem {
     lerpC(this.hemi.groundColor, PAL.hemiGroundNight, PAL.hemiGroundDay, dayK);
     this.hemi.groundColor.multiply(this._c1.copy(PAL.white).lerp(sc, 0.3 * (1 - night)));
     // overcast: flatter, slightly brighter diffuse sky light
-    this.hemi.intensity = THREE.MathUtils.lerp(0.75, 1.15, dayK) * (1 + 0.25 * oc * dayK);
-    if (this.envEnabled) scene.environmentIntensity = THREE.MathUtils.lerp(0.25, 0.55, dayK) * (1 - 0.3 * oc);
+    this.hemi.intensity = THREE.MathUtils.lerp(1.5, 0.45, dayK) * (1 + 0.25 * oc * dayK);
+    if (this.envEnabled) scene.environmentIntensity = THREE.MathUtils.lerp(0.5, 1.0, dayK) * (1 - 0.2 * oc);
+    else this.hemi.intensity *= 2.2;
+
+    // photo skies: cross-fade by sun elevation and turn their sun to the game's sun azimuth
+    U.uDayMix.value = this.hasPhoto.day ? ss(e, 0.08, 0.32) : 0;
+    U.uSunsetMix.value = this.hasPhoto.sunset ? ss(e, -0.1, -0.01) * (1 - ss(e, 0.1, 0.3)) : 0;
+    const az = Math.atan2(s.z, s.x);
+    U.uDayRot.value = PHOTO_SUN_AZ.day - az;
+    U.uSunsetRot.value = PHOTO_SUN_AZ.sunset - az;
     U.uGround.value.copy(PAL.ground).multiplyScalar(THREE.MathUtils.lerp(0.15, 1, dayK));
   }
 

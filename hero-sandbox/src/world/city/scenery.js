@@ -4,6 +4,7 @@ import { C, distToSeg } from './layout.js';
 import { NATURE, buildWaterGeometry } from './water.js';
 import { roadAtlas, pavingTexture, grassTexture, facadeTextures, ROAD_TILE, PAVE_TILE, GRASS_TILE } from './textures.js';
 import { makeRng } from './rng.js';
+import { treeGeometries } from './trees.js';
 
 /**
  * Builds every static, non-destructible piece of the city: ground, roads, sidewalks, embankments,
@@ -298,15 +299,28 @@ function buildBridge(b, pave, steel, physics, statics) {
 function buildTrees(city, L, group, physics, q, shadows) {
   const n = L.trees.length;
   if (!n) return;
-  const trunkGeo = new THREE.CylinderGeometry(0.16, 0.26, 3.2, 6).translate(0, 1.6, 0);
-  const crownGeo = new THREE.IcosahedronGeometry(1, q === 'low' ? 0 : 1);
-  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x5a4636 });
-  const crownMat = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true });
+  const { leaves, bark } = city.models ?? {};
+  const real = leaves && bark;
+  let trunkGeo, crownGeo, trunkMat, crownMat;
+  if (real) {
+    const g = treeGeometries(q);
+    trunkGeo = g.wood;
+    crownGeo = g.crown;
+    trunkMat = new THREE.MeshLambertMaterial({ map: bark, color: 0xb9a892 });
+    leaves.anisotropy = 2;
+    crownMat = new THREE.MeshLambertMaterial({ map: leaves, vertexColors: true, alphaTest: 0.42, side: THREE.DoubleSide, emissive: 0x0b1204 });
+  } else {
+    trunkGeo = new THREE.CylinderGeometry(0.16, 0.26, 3.2, 6).translate(0, 1.6, 0);
+    crownGeo = new THREE.IcosahedronGeometry(1, q === 'low' ? 0 : 1);
+    trunkMat = new THREE.MeshLambertMaterial({ color: 0x5a4636 });
+    crownMat = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true });
+  }
   applySway(trunkMat, 'tree');
-  applySway(crownMat, 'tree');
+  applySway(crownMat, 'tree', { upNormals: real });
   const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, n);
   const crowns = new THREE.InstancedMesh(crownGeo, crownMat, n);
-  const greens = [0x4d7a32, 0x5b8a3a, 0x3f6b2c, 0x6c9442, 0x4a7f45, 0x7a8f3a].map((h) => new THREE.Color(h));
+  // real crowns are textured: instance colours only shift the tone
+  const greens = (real ? [0xffffff, 0xe8f0d8, 0xd2e2cc, 0xfff4cc, 0xd8d8c8, 0xf0ffe0] : [0x4d7a32, 0x5b8a3a, 0x3f6b2c, 0x6c9442, 0x4a7f45, 0x7a8f3a]).map((h) => new THREE.Color(h));
   const m = new THREE.Matrix4(), qd = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3();
   const rng = makeRng(99);
   L.trees.forEach((t, i) => {
@@ -314,7 +328,8 @@ function buildTrees(city, L, group, physics, q, shadows) {
     qd.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, rng() * Math.PI * 2);
     m.compose(p.set(t.x, 0, t.z), qd, sc.set(s, s, s));
     trunks.setMatrixAt(i, m);
-    m.compose(p.set(t.x, 3.0 * s + 1.4 * s, t.z), qd, sc.set(2.5 * s * (0.9 + rng() * 0.25), 2.2 * s, 2.5 * s * (0.9 + rng() * 0.25)));
+    if (real) m.compose(p.set(t.x, 0, t.z), qd, sc.set(s, s * (0.92 + rng() * 0.2), s));
+    else m.compose(p.set(t.x, 3.0 * s + 1.4 * s, t.z), qd, sc.set(2.5 * s * (0.9 + rng() * 0.25), 2.2 * s, 2.5 * s * (0.9 + rng() * 0.25)));
     crowns.setMatrixAt(i, m);
     crowns.setColorAt(i, greens[Math.floor(t.hue * greens.length)]);
     physics.addStaticBox(new THREE.Vector3(t.x, 1.8 * s, t.z), new THREE.Vector3(0.45 * s, 3.6 * s, 0.45 * s), { userData: { type: 'ground', kind: 'tree' } });
@@ -324,7 +339,11 @@ function buildTrees(city, L, group, physics, q, shadows) {
     const depth = new THREE.MeshDepthMaterial();
     applySway(depth, 'tree');
     trunks.customDepthMaterial = depth;
-    crowns.customDepthMaterial = depth;
+    if (real) {
+      const leafDepth = new THREE.MeshDepthMaterial({ map: leaves, alphaTest: 0.42 });
+      applySway(leafDepth, 'tree');
+      crowns.customDepthMaterial = leafDepth;
+    } else crowns.customDepthMaterial = depth;
   }
   for (const im of [trunks, crowns]) {
     im.castShadow = shadows;
@@ -636,10 +655,13 @@ function buildGroundCover(city, L, group, q, shadows) {
 
   // ---------------------------------------------------------------- bushes (one draw call)
   const nBush = high ? 230 : 70;
-  const bushMat = new THREE.MeshLambertMaterial({ flatShading: true });
-  applySway(bushMat, 'bush', { cover: true, coverFar: { value: high ? 260 : 180 } });
-  const bushes = new THREE.InstancedMesh(bushGeometry(), bushMat, nBush);
-  const bushGreens = [0x3f6a2c, 0x4a7632, 0x355f2a, 0x56803a, 0x5a6e2e].map((h) => new THREE.Color(h));
+  const leaves = city.models?.leaves;
+  const bushMat = leaves
+    ? new THREE.MeshLambertMaterial({ map: leaves, vertexColors: true, alphaTest: 0.42, side: THREE.DoubleSide, emissive: 0x0b1204 })
+    : new THREE.MeshLambertMaterial({ flatShading: true });
+  applySway(bushMat, 'bush', { cover: true, upNormals: !!leaves, coverFar: { value: high ? 260 : 180 } });
+  const bushes = new THREE.InstancedMesh(leaves ? treeGeometries('low').crown.translate(0, -4.6, 0).scale(0.42, 0.34, 0.42).translate(0, 0.5, 0) : bushGeometry(), bushMat, nBush);
+  const bushGreens = (leaves ? [0xc8d8b8, 0xd8e0c8, 0xb0c8a8, 0xe0e8c0, 0xd0d0a8] : [0x3f6a2c, 0x4a7632, 0x355f2a, 0x56803a, 0x5a6e2e]).map((h) => new THREE.Color(h));
   let bi = 0;
   for (let tries = 0; bi < nBush && tries < nBush * 25; tries++) {
     const a = pick();

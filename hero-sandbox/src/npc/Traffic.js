@@ -1,19 +1,19 @@
 import * as THREE from 'three';
 import { G, groups } from '../core/Physics.js';
+import { VARIANTS, vehicleGeometry, wheelGeometry, wheelPositions, carMaterial, pickVariant, paintFor, WHEEL_RADIUS } from '../world/destruction/vehicles.js';
 
 /**
  * Traffic: kinematic cars that follow lanes on nav.roads (right-hand traffic), steer with pure pursuit,
  * brake for anything in front (hero, civilians, debris, other cars), and become fully physical props when
  * hit hard (handed to destruction.spawnCar if available, else a local dynamic car).
  *
- * Rendering: InstancedMesh for car bodies / cabins / wheels / lights (4 draw calls total).
+ * Rendering: one InstancedMesh per vehicle variant plus one for all wheels (spun individually).
  * Special vehicles (runaway truck) use their own mesh but share the driving logic.
  */
 const BUDGET = { low: 6, medium: 12, high: 20 };
 const SPAWN_MIN = 45;
 const SPAWN_MAX = 140;
 const DESPAWN = 165;
-const CAR_COLORS = [0xc0392b, 0x2c3e50, 0xecf0f1, 0x16a085, 0xf1c40f, 0x7f8c8d, 0x2980b9, 0x111111, 0x8e44ad, 0xd35400, 0x95a5a6];
 const CAR_SIZE = new THREE.Vector3(1.9, 1.45, 4.4);
 
 const _m = new THREE.Matrix4();
@@ -27,8 +27,7 @@ const _s = new THREE.Vector3(1, 1, 1);
 const _c = new THREE.Color();
 const _up = new THREE.Vector3(0, 1, 0);
 const _zero = new THREE.Matrix4().makeScale(0, 0, 0);
-const WHEELS = [[-0.92, 0.36, 1.4], [0.92, 0.36, 1.4], [-0.92, 0.36, -1.4], [0.92, 0.36, -1.4]];
-const LIGHTS = [[-0.62, 0.72, 2.21, 0xfff3c4], [0.62, 0.72, 2.21, 0xfff3c4], [-0.66, 0.75, -2.21, 0xff2222], [0.66, 0.75, -2.21, 0xff2222]];
+const _turn = new THREE.Matrix4().makeRotationY(-Math.PI / 2);
 
 export class Traffic {
   constructor(game, manager) {
@@ -57,25 +56,17 @@ export class Traffic {
       game.scene.add(m);
       return m;
     };
-    this.geo = {
-      body: new THREE.BoxGeometry(1.9, 0.72, 4.4),
-      cabin: new THREE.BoxGeometry(1.7, 0.62, 2.3),
-      wheel: new THREE.CylinderGeometry(0.36, 0.36, 0.26, 10).rotateZ(Math.PI / 2),
-      light: new THREE.BoxGeometry(0.34, 0.16, 0.06),
-    };
-    this.mats = {
-      body: new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.5 }),
-      cabin: new THREE.MeshStandardMaterial({ color: 0x1b2633, roughness: 0.15, metalness: 0.7 }),
-      wheel: new THREE.MeshLambertMaterial({ color: 0x151515 }),
-      light: new THREE.MeshBasicMaterial({ color: 0xffffff }),
-    };
-    this.iBody = mk(this.geo.body, this.mats.body, n);
-    this.iCabin = mk(this.geo.cabin, this.mats.cabin, n);
-    this.iWheel = mk(this.geo.wheel, this.mats.wheel, n * 4);
-    this.iLight = mk(this.geo.light, this.mats.light, n * 4);
-    this.iLight.castShadow = false;
-    for (let i = 0; i < n * 4; i++) this.iLight.setColorAt(i, _c.set(LIGHTS[i % 4][3]));
-    this.iBody.setColorAt(0, _c.set(0xffffff));
+    this.mat = carMaterial();
+    this.bodies = {};
+    for (const v of VARIANTS) {
+      const m = mk(vehicleGeometry(v, false), this.mat, n);
+      m.count = 0;
+      m.setColorAt(0, _c.set(0xffffff));
+      this.bodies[v] = m;
+    }
+    this.iWheel = mk(wheelGeometry(), this.mat, n * 4);
+    this.iWheel.setColorAt(0, _c.set(0xffffff));
+    this.iWheel.count = 0;
     for (let i = 0; i < n; i++) {
       const car = this._makeVehicle(CAR_SIZE, 1400);
       car.slot = i;
@@ -198,23 +189,14 @@ export class Traffic {
   _activateCar(car, fx, fz) {
     car.maxSpeed = 8 + Math.random() * 6;
     if (!this.placeOnRoad(car, fx, fz, this.frame < 3 ? 12 : SPAWN_MIN, SPAWN_MAX)) return false;
-    car.color = CAR_COLORS[(Math.random() * CAR_COLORS.length) | 0];
-    this.iBody.setColorAt(car.slot, _c.set(car.color));
-    this.iBody.instanceColor.needsUpdate = true;
+    car.variant = pickVariant();
+    car.color = paintFor(car.variant);
     return true;
   }
 
   _deactivate(v) {
     v.active = false;
     v.body.setEnabled(false);
-    if (v.slot >= 0) {
-      this.iBody.setMatrixAt(v.slot, _zero);
-      this.iCabin.setMatrixAt(v.slot, _zero);
-      for (let k = 0; k < 4; k++) {
-        this.iWheel.setMatrixAt(v.slot * 4 + k, _zero);
-        this.iLight.setMatrixAt(v.slot * 4 + k, _zero);
-      }
-    }
     if (v.mesh) v.mesh.visible = false;
   }
 
@@ -244,7 +226,7 @@ export class Traffic {
     glass.position.set(0, 2.3, 4.42);
     g.add(cab, box, glass);
     for (const [x, , z] of [[-1.15, 0, 3.0], [1.15, 0, 3.0], [-1.15, 0, -2.2], [1.15, 0, -2.2], [-1.15, 0, -3.4], [1.15, 0, -3.4]]) {
-      const w = new THREE.Mesh(this.geo?.wheel ?? new THREE.CylinderGeometry(0.36, 0.36, 0.26, 10).rotateZ(Math.PI / 2), this.mats?.wheel ?? new THREE.MeshLambertMaterial({ color: 0x151515 }));
+      const w = new THREE.Mesh(wheelGeometry().clone().rotateY(Math.PI / 2), this.mat ?? carMaterial());
       w.scale.setScalar(1.4);
       w.position.set(x, 0.5, z);
       g.add(w);
@@ -316,7 +298,7 @@ export class Traffic {
     let prop = null;
     if (v.kind === 'car' && typeof game.destruction?.spawnCar === 'function') {
       try {
-        prop = game.destruction.spawnCar(pos, yaw, v.color);
+        prop = game.destruction.spawnCar(pos, yaw - Math.PI / 2, v.color, v.variant);
       } catch (e) {
         console.warn('spawnCar failed', e);
         prop = null;
@@ -344,16 +326,12 @@ export class Traffic {
     let mesh = v.mesh;
     if (!mesh) {
       mesh = new THREE.Group();
-      const body = new THREE.Mesh(this.geo.body, new THREE.MeshStandardMaterial({ color: v.color, roughness: 0.5, metalness: 0.4 }));
-      body.position.y = 0.6 - v.size.y / 2;
-      const cab = new THREE.Mesh(this.geo.cabin, this.mats.cabin);
-      cab.position.set(0, 1.25 - v.size.y / 2, -0.2);
-      mesh.add(body, cab);
-      for (const [x, y, z] of WHEELS) {
-        const w = new THREE.Mesh(this.geo.wheel, this.mats.wheel);
-        w.position.set(x, y - v.size.y / 2, z);
-        mesh.add(w);
-      }
+      const geo = vehicleGeometry(v.variant ?? 'sedan').clone().rotateY(-Math.PI / 2).translate(0, -v.size.y / 2, 0);
+      const body = new THREE.InstancedMesh(geo, this.mat, 1); // instanced so the paint colour applies
+      body.setMatrixAt(0, _m.identity());
+      body.setColorAt(0, _c.set(v.color));
+      body.userData.ownGeometry = true;
+      mesh.add(body);
       mesh.traverse((o) => (o.castShadow = game.quality !== 'low'));
       game.scene.add(mesh);
     } else {
@@ -384,6 +362,11 @@ export class Traffic {
     if (i >= 0) this.wrecks.splice(i, 1);
     this.game.physics.remove(w.entry);
     this.game.scene.remove(w.mesh);
+    w.mesh.traverse((o) => {
+      if (!o.userData.ownGeometry) return;
+      o.geometry.dispose();
+      o.dispose();
+    });
   }
 
   // ------------------------------------------------------------------ update
@@ -414,8 +397,8 @@ export class Traffic {
       const step = car.acc;
       car.acc = 0;
       this._drive(car, step);
-      this._renderCar(car);
     }
+    if (this.bodies) this._renderCars();
     for (const v of this.special) {
       if (!v.active) continue;
       this._drive(v, dt);
@@ -427,12 +410,6 @@ export class Traffic {
       w.t += dt;
       const t = w.entry.body.translation();
       if (w.entry.fellOut || (w.t > 20 && (t.x - focus.x) ** 2 + (t.z - focus.z) ** 2 > 200 * 200)) this._removeWreck(w);
-    }
-    if (this.iBody) {
-      this.iBody.instanceMatrix.needsUpdate = true;
-      this.iCabin.instanceMatrix.needsUpdate = true;
-      this.iWheel.instanceMatrix.needsUpdate = true;
-      this.iLight.instanceMatrix.needsUpdate = true;
     }
   }
 
@@ -495,21 +472,30 @@ export class Traffic {
     }
   }
 
-  _renderCar(v) {
-    _q.setFromAxisAngle(_up, v.yaw);
-    _root.compose(v.pos, _q, _s);
-    const i = v.slot;
-    _local.makeTranslation(0, 0.62, 0);
-    this.iBody.setMatrixAt(i, _m.multiplyMatrices(_root, _local));
-    _local.makeTranslation(0, 1.28, -0.25);
-    this.iCabin.setMatrixAt(i, _m.multiplyMatrices(_root, _local));
-    for (let k = 0; k < 4; k++) {
-      const w = WHEELS[k];
-      _local.makeRotationX(v.wheelRot).setPosition(w[0], w[1], w[2]);
-      this.iWheel.setMatrixAt(i * 4 + k, _m.multiplyMatrices(_root, _local));
-      const l = LIGHTS[k];
-      _local.makeTranslation(l[0], l[1], l[2]);
-      this.iLight.setMatrixAt(i * 4 + k, _m.multiplyMatrices(_root, _local));
+  /** Pack every active car into the instanced meshes of its variant. */
+  _renderCars() {
+    for (const k in this.bodies) this.bodies[k].count = 0;
+    let wheels = 0;
+    for (const v of this.cars) {
+      if (!v.active) continue;
+      _q.setFromAxisAngle(_up, v.yaw);
+      _root.compose(v.pos, _q, _s);
+      // vehicle models face +x, traffic heading is +z
+      const mesh = this.bodies[v.variant];
+      const i = mesh.count++;
+      mesh.setMatrixAt(i, _m.multiplyMatrices(_root, _turn));
+      mesh.setColorAt(i, _c.set(v.color));
+      for (const [x, y, z] of wheelPositions(v.variant)) {
+        const k = y / WHEEL_RADIUS;
+        _local.makeRotationZ(-v.wheelRot).scale(_v.set(k, k, 1)).setPosition(x, y, z);
+        this.iWheel.setMatrixAt(wheels++, _m.multiplyMatrices(_root, _turn).multiply(_local));
+      }
+    }
+    this.iWheel.count = wheels;
+    for (const m of [...Object.values(this.bodies), this.iWheel]) {
+      m.visible = m.count > 0;
+      m.instanceMatrix.needsUpdate = true;
+      if (m !== this.iWheel) m.instanceColor.needsUpdate = true;
     }
   }
 

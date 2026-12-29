@@ -402,7 +402,14 @@ export class HeroModel {
     const lerp = (o, prop, v, k = 12) => {
       o.rotation[prop] += (v - o.rotation[prop]) * (1 - Math.exp(-dt * k));
     };
-    if (s.flying || this.pose === 'fly') {
+    if (this.skin && !s.flying && this.pose !== 'fly') {
+      // skinned heroes: library clips do the walking and jumping, the rig only settles back to neutral
+      for (const k of ['hips', 'neck', 'armL', 'armR', 'foreL', 'foreR', 'legL', 'legR', 'shinL', 'shinR']) {
+        for (const a of ['x', 'y', 'z']) lerp(p[k], a, 0, 18);
+      }
+    } else if (this.skin) {
+      this._flyPose(dt, s, lerp);
+    } else if (s.flying || this.pose === 'fly') {
       const fast = Math.min((s.flySpeed ?? 0) / 30, 1);
       lerp(p.hips, 'x', fast * 1.35);
       lerp(p.armR, 'x', -fast * 2.9);
@@ -465,6 +472,38 @@ export class HeroModel {
       p.armR.rotation.z = 0.3;
     }
     this.pose = null;
+  }
+
+  /** Flight for skinned heroes: hover, climb, cruise (one fist forward) and boost (both fists forward). */
+  _flyPose(dt, s, lerp) {
+    const p = this.parts;
+    const h = s.speed ?? 0;
+    const vy = s.verticalSpeed ?? 0;
+    const fast = THREE.MathUtils.smoothstep(h, 3, 28);
+    const boost = THREE.MathUtils.smoothstep(h, 60, 100);
+    const climb = THREE.MathUtils.smoothstep(vy, 6, 20) * (1 - fast);
+    const drop = THREE.MathUtils.smoothstep(-vy, 6, 20) * (1 - fast);
+    this.phase += dt;
+    const b = Math.sin(this.phase * 2.2);
+    const mix = (hover, cruise) => hover + (cruise - hover) * fast;
+    // body pitches into the flight direction and follows the climb angle
+    const pitch = fast * THREE.MathUtils.clamp(1.42 - Math.atan2(vy, Math.max(h, 1)), 0.5, 2.0);
+    lerp(p.hips, 'x', pitch, 7);
+    lerp(p.hips, 'z', 0, 7);
+    lerp(p.neck, 'x', -Math.min(pitch, 1.5) * 0.72 - climb * 0.3, 8);
+    lerp(p.armR, 'x', mix(0.12, -2.95) * (1 - climb) - 2.95 * climb, 9);
+    lerp(p.armR, 'z', mix(0.3 + b * 0.04, 0.06) - drop * -0.5 - climb * 0.2, 9);
+    lerp(p.foreR, 'x', mix(-0.35, 0) * (1 - climb), 9);
+    lerp(p.armL, 'x', mix(0.12, 0.2 + (-2.95 - 0.2) * boost) + climb * 0.15, 9);
+    lerp(p.armL, 'z', mix(-0.3 - b * 0.04, -0.14 + 0.08 * boost) - drop * 0.5, 9);
+    lerp(p.foreL, 'x', mix(-0.35, -0.12 * (1 - boost)), 9);
+    // one knee up while hovering, legs together and trailing at speed
+    lerp(p.legL, 'x', mix(-0.42 - b * 0.05, 0.04), 8);
+    lerp(p.shinL, 'x', mix(0.85 + b * 0.08, 0.1), 8);
+    lerp(p.legR, 'x', mix(0.06, -0.03 + b * 0.02), 8);
+    lerp(p.shinR, 'x', mix(0.22 - b * 0.05, 0.22), 8);
+    lerp(p.legL, 'z', mix(-0.05, 0), 8);
+    lerp(p.legR, 'z', mix(0.05, 0), 8);
   }
 
   /** Free the merged skin geometries + bone texture (the shared NPC body cache is kept). */

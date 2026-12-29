@@ -18,9 +18,9 @@ import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
  *   pipeline.hitFlash(intensity, color?)          color: 'white' (default) | 'red' | hex | THREE.Color
  *   pipeline.chromaticPulse(amount)               0..1, decays on its own
  *
- * low    : no composer, plain renderer.render with ACES (no grade pass to restore AgX contrast).
- * medium : HDR (half float) -> bloom -> AgX output -> FXAA -> grade (vignette, grain, CA, flash).
- * high   : HDR -> half-res GTAO -> sun shafts -> bloom -> AgX output -> SMAA -> grade.
+ * low    : no composer, plain renderer.render with ACES at the same exposure.
+ * medium : HDR (half float) -> bloom -> ACES output -> FXAA -> grade (vignette, grain, CA, flash).
+ * high   : HDR -> half-res GTAO -> sun shafts -> bloom -> ACES output -> SMAA -> grade.
  * HDR effects (AO, shafts, bloom) run before tone mapping; display-space effects (AA, grade,
  * grain) after it. Any init/render failure falls back to renderer.render.
  * Dynamic resolution scales the composer pixel ratio (the renderer pixel ratio on low).
@@ -176,7 +176,8 @@ const NIGHT_HIGH = new THREE.Vector3(0.016, 0.007, -0.012);
 const RED = new THREE.Color(1.0, 0.08, 0.04);
 const WHITE = new THREE.Color(1, 1, 1);
 
-const AGX_EXPOSURE = 1.05;
+const EXPOSURE = 1.12;
+const LOW_SUN_EXPOSURE = 0.55;
 const SCALE_STEPS = [1, 0.85, 0.72, 0.6];
 
 export class RenderPipeline {
@@ -272,8 +273,8 @@ export class RenderPipeline {
     }
     try {
       this._buildPasses(q);
-      r.toneMapping = THREE.AgXToneMapping;
-      r.toneMappingExposure = AGX_EXPOSURE;
+      r.toneMapping = THREE.ACESFilmicToneMapping;
+      r.toneMappingExposure = EXPOSURE;
       this.composer.setPixelRatio(this.basePixelRatio);
     } catch (e) {
       this._fail(e);
@@ -283,7 +284,7 @@ export class RenderPipeline {
   _usePlain() {
     const r = this.game.renderer;
     r.toneMapping = THREE.ACESFilmicToneMapping;
-    r.toneMappingExposure = 1;
+    r.toneMappingExposure = EXPOSURE;
   }
 
   _buildPasses(q) {
@@ -299,11 +300,11 @@ export class RenderPipeline {
       ? [P.render, P.gtao, P.shafts, P.bloom, P.output, P.smaa, P.grade]
       : [P.render, P.bloom, P.output, P.fxaa, P.grade];
     for (const p of list) c.addPass(p);
-    P.bloom.strength = q === 'high' ? 0.65 : 0.55;
+    P.bloom.strength = q === 'high' ? 0.42 : 0.35;
     P.bloom.radius = q === 'high' ? 0.5 : 0.4;
     const U = P.grade.uniforms;
-    U.uGrain.value = q === 'high' ? 0.045 : 0.03;
-    U.uVignette.value = q === 'high' ? 0.32 : 0.28;
+    U.uGrain.value = q === 'high' ? 0.022 : 0.015;
+    U.uVignette.value = q === 'high' ? 0.24 : 0.2;
   }
 
   _makeGTAO() {
@@ -312,7 +313,7 @@ export class RenderPipeline {
     const gtao = new GTAOPass(g.scene, g.camera, size.x, size.y);
     gtao.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.5, thickness: 1.5, distanceFallOff: 1, scale: 1, samples: 12, screenSpaceRadius: false });
     gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 12 });
-    gtao.blendIntensity = 0.75;
+    gtao.blendIntensity = 0.62;
     // AO at half resolution: the blend samples the AO texture by uv, so the main image stays full res
     const baseSetSize = GTAOPass.prototype.setSize;
     gtao.setSize = function (w, h) { baseSetSize.call(this, Math.max(1, Math.round(w * 0.5)), Math.max(1, Math.round(h * 0.5))); };
@@ -348,6 +349,9 @@ export class RenderPipeline {
     r.info.reset?.();
     this._decay(dt);
     this._trackFrameTime();
+    // open the exposure as the sun drops, so dusk and night streets stay readable
+    const sunY = g.world?.sky?.sunDir?.y ?? 1;
+    r.toneMappingExposure = EXPOSURE + LOW_SUN_EXPOSURE * (1 - THREE.MathUtils.smoothstep(sunY, -0.02, 0.45));
     if (this.quality === 'low' || !this.composer || this.failed) {
       r.render(g.scene, g.camera);
       return;
@@ -484,13 +488,13 @@ export class RenderPipeline {
     const rain = g.weather?.rain ?? 0;
 
     // bloom: only genuinely bright things by day (sun, glints, fx), lit windows / lamps at night
-    P.bloom.threshold = THREE.MathUtils.lerp(1.1, 0.72, nf);
+    P.bloom.threshold = THREE.MathUtils.lerp(1.6, 0.72, nf);
 
     const U = P.grade.uniforms;
-    U.uLift.value.setScalar(-0.035 + nf * 0.01);
-    U.uGammaExp.value.setScalar(1.05);
+    U.uLift.value.setScalar(-0.012 + nf * 0.004);
+    U.uGammaExp.value.setScalar(1.0);
     U.uGain.value.set(1.035, 1.03, 1.025);
-    U.uSat.value = (1.14 - nf * 0.06) * (1 - rain * 0.18);
+    U.uSat.value = (1.07 - nf * 0.03) * (1 - rain * 0.18);
     U.uShadowTint.value.lerpVectors(DAY_SHADOW, NIGHT_SHADOW, nf);
     U.uHighTint.value.lerpVectors(DAY_HIGH, NIGHT_HIGH, nf);
     U.uCA.value = this.ca * 0.014;
@@ -516,7 +520,7 @@ export class RenderPipeline {
         const sx = v.x * 0.5 + 0.5;
         const sy = v.y * 0.5 + 0.5;
         const off = Math.max(0, Math.abs(sx - 0.5) - 0.5, Math.abs(sy - 0.5) - 0.5);
-        strength = 0.55 * (1 - nf) * THREE.MathUtils.smoothstep(facing, 0.05, 0.45) * (1 - THREE.MathUtils.smoothstep(off, 0, 0.35));
+        strength = 0.35 * (1 - nf) * THREE.MathUtils.smoothstep(facing, 0.05, 0.45) * (1 - THREE.MathUtils.smoothstep(off, 0, 0.35));
         P.shafts.uniforms.uSun.value.set(sx, sy);
       }
     }

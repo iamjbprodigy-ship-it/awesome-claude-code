@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { G, GRAVITY, groups } from '../core/Physics.js';
 import { HeroModel } from './HeroModel.js';
+import { skinHero } from './HeroSkin.js';
 
 /**
  * Player-controlled hero. Kinematic capsule driven by Rapier's KinematicCharacterController.
@@ -81,6 +82,9 @@ export class Hero {
     this.model = this.powerSet.buildModel() ?? new HeroModel();
     this.model.group.scale.setScalar(this.scale);
     game.scene.add(this.model.group);
+    // real skinned character on top of the rig (falls back to the procedural body if it can't load)
+    this.model.onSkinned = () => this._reskinClones();
+    skinHero(this.model, PowerSetClass.id);
 
     this.abilityState = this.powerSet.abilities.map((a) => ({
       cooldownLeft: 0,
@@ -287,7 +291,19 @@ export class Hero {
     });
   }
 
+  /** The GLB arrived after spawn: afterimage copies of the hero must be re-made from the new node tree. */
+  _reskinClones() {
+    const fx = this.powerSet.fx;
+    const old = fx?.after;
+    if (!old) return;
+    const color = old.pool[0]?.mat.color.getHex();
+    fx.after = new old.constructor(old.scene, this.model.group, color, old.pool.length);
+    old.dispose();
+  }
+
   dispose() {
+    this.model.skinCancelled = true;
+    this.model.skin?.dispose();
     this.powerSet.dispose();
     this.game.scene.remove(this.model.group);
     this.game.physics.world.removeCharacterController(this.cc);

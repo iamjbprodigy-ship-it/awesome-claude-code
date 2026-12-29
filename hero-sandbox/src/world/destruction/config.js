@@ -41,9 +41,9 @@ export const kindOf = (k) => KINDS[k] ?? KINDS.blunt;
 
 /** Per-quality budgets. */
 export const BUDGET = {
-  low: { debris: 120, bigChunks: 24, rubble: 700, maxAge: 9, chunksPerCell: 1, props: 0.55, glass: 0.5, shadows: false },
-  medium: { debris: 250, bigChunks: 44, rubble: 1400, maxAge: 14, chunksPerCell: 2, props: 0.8, glass: 0.8, shadows: true },
-  high: { debris: 450, bigChunks: 70, rubble: 2600, maxAge: 22, chunksPerCell: 3, props: 1, glass: 1, shadows: true },
+  low: { debris: 120, bigChunks: 24, rubble: 700, maxAge: 9, chunksPerCell: 1, props: 0.55, glass: 0.5, shadows: false, reliefFloors: 2, facadeExtras: false, aircons: 0 },
+  medium: { debris: 250, bigChunks: 44, rubble: 1400, maxAge: 14, chunksPerCell: 2, props: 0.8, glass: 0.8, shadows: true, reliefFloors: 999, facadeExtras: true, aircons: 500 },
+  high: { debris: 450, bigChunks: 70, rubble: 2600, maxAge: 22, chunksPerCell: 3, props: 1, glass: 1, shadows: true, reliefFloors: 999, facadeExtras: true, aircons: 900 },
 };
 
 /** Default facade colours per style (descriptor.color overrides). */

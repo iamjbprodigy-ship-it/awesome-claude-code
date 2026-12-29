@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { G, groups } from '../../core/Physics.js';
 import { MATERIALS, STYLES, STYLE_COLORS } from './config.js';
 import { GeoBuilder } from './GeoBuilder.js';
+import { reliefIntact, reliefCell, roofPlant, airconSpots, hash } from './facade.js';
 
 const _c = new THREE.Color();
 const SCORCH = new THREE.Color(0.05, 0.045, 0.04);
@@ -37,14 +38,6 @@ export function greedyBoxes(mask, nx, ny, nz, maxDim = 1e9, maxH = maxDim) {
         out.push([i, j, k, i1, j1, k1]);
       }
   return out;
-}
-
-function hash(n) {
-  n = (n ^ 61) ^ (n >>> 16);
-  n = (n + (n << 3)) | 0;
-  n ^= n >>> 4;
-  n = Math.imul(n, 0x27d4eb2d);
-  return ((n ^ (n >>> 15)) >>> 0) / 4294967296;
 }
 
 /**
@@ -233,6 +226,30 @@ export class DestructibleBuilding {
       if (axis === 1) return sign > 0 ? { bucket: 1, color: rc } : null;
       return { bucket: 0, color: col, uv: axis === 0 ? uvx : uvz };
     });
+    reliefIntact(gb, this, col);
+  }
+
+  /** Instanced air-conditioners: allocate once, drop each one with its cell. */
+  syncAircons() {
+    const pool = this.sys.acPool;
+    if (!pool) return;
+    if (!this.aircons) {
+      this.aircons = airconSpots(this);
+      const q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3();
+      for (const a of this.aircons) {
+        a.slot = this.solid[a.cell] ? pool.alloc() : -1;
+        if (a.slot < 0) continue;
+        this.toWorld(a.x, a.y, a.z, p);
+        q.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, this.rotY + a.rot);
+        pool.setTRS(a.slot, p, q, s.setScalar(a.s));
+      }
+    }
+    for (const a of this.aircons) {
+      if (a.slot < 0 || this.solid[a.cell]) continue;
+      pool.release(a.slot);
+      a.slot = -1;
+    }
+    pool.flush();
   }
 
   cellFacadeColor(c, now, out) {
@@ -276,6 +293,7 @@ export class DestructibleBuilding {
           const mx = [mn[0] + cw, mn[1] + ch, mn[2] + cd];
           let facadeDone = false;
           let interiorDone = false;
+          if (j === ny - 1) roofPlant(gb, this, i, k);
           for (let f = 0; f < 6; f++) {
             const [dx, dy, dz] = D[f];
             const ni = i + dx,
@@ -296,7 +314,10 @@ export class DestructibleBuilding {
                 this.cellFacadeColor(c, now, fc);
                 facadeDone = true;
               }
-              gb.face(0, axis, sign, w, mn[ta], mx[ta], mn[tb], mx[tb], [fc.r, fc.g, fc.b], axis === 0 ? uvx : uvz);
+              const rgb = [fc.r, fc.g, fc.b];
+              const uv = axis === 0 ? uvx : uvz;
+              gb.face(0, axis, sign, w, mn[ta], mx[ta], mn[tb], mx[tb], rgb, uv);
+              reliefCell(gb, this, (axis === 0 ? 0 : 2) + (sign > 0 ? 0 : 1), i, j, k, rgb, uv);
               continue;
             }
             if (solid[ni + nx * (nk + nz * nj)]) continue;
@@ -320,6 +341,7 @@ export class DestructibleBuilding {
     }
     gb.build(this.mesh.geometry);
     this.mesh.visible = this.alive > 0;
+    this.syncAircons();
   }
 
   _tint(base, c, now, out) {

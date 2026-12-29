@@ -1,8 +1,8 @@
 # Hero Sandbox — Architecture & Team Contract
 
 Open-world, physics-driven superhero sandbox for **landscape mobile browsers** (installable PWA).
-Stack: **Three.js** (rendering) + **Rapier 3D** (WASM physics) + **Vite**. No external asset files:
-all geometry, textures (canvas-generated), and audio (WebAudio synthesis) are procedural.
+Stack: **Three.js** (rendering) + **Rapier 3D** (WASM physics) + **Vite**. Real CC0 assets live in `public/assets/` (see each CREDITS.md), with procedural fallbacks:
+audio is synthesised in WebAudio.
 
 ## Heroes (original characters, archetype power sets)
 | id | Name | Archetype |

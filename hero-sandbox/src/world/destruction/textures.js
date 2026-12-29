@@ -97,7 +97,7 @@ const WINDOW = {
  * frameR/frameM = mullions + sills, grime = streak amount, wear = chipped edge amount.
  */
 const SURF = {
-  glass: { wallR: 0.42, wallM: 0.65, glassR: 0.05, glassM: 0.45, frameR: 0.38, frameM: 0.75, grime: 0.35, wear: 0.15 },
+  glass: { wallR: 0.32, wallM: 0.7, glassR: 0.05, glassM: 0.78, frameR: 0.38, frameM: 0.75, grime: 0.35, wear: 0.15 },
   concrete: { wallR: 0.9, wallM: 0.0, glassR: 0.07, glassM: 0.25, frameR: 0.55, frameM: 0.35, grime: 1.0, wear: 0.7 },
   brick: { wallR: 0.94, wallM: 0.0, glassR: 0.08, glassM: 0.22, frameR: 0.8, frameM: 0.0, grime: 0.8, wear: 0.9 },
   industrial: { wallR: 0.58, wallM: 0.5, glassR: 0.1, glassM: 0.25, frameR: 0.6, frameM: 0.45, grime: 1.2, wear: 0.5 },
@@ -109,6 +109,52 @@ const grey = (v) => {
 };
 /** roughness/metalness canvas colour: G = roughness, B = metalness (three's packing). */
 const rm = (r, m) => `rgb(0,${Math.round(Math.min(1, r) * 255)},${Math.round(Math.min(1, m) * 255)})`;
+
+/**
+ * Photo wall surfaces (public/assets/surfaces), set by Surfaces once they have loaded; until then (or if
+ * loading fails) the walls are drawn procedurally. `reps` = photo repeats across one 4 x 4 tile (integer,
+ * so the tile stays seamless); normal/rough are optional.
+ */
+const photos = {};
+const PHOTO_REPS = { brick: 6, concrete: 4, industrial: 4 };
+export function setFacadePhoto(style, maps) {
+  photos[style] = maps;
+}
+
+function tileImage(ctx, img, S, reps) {
+  const s = S / reps;
+  for (let y = 0; y < reps; y++) for (let x = 0; x < reps; x++) ctx.drawImage(img, x * s, y * s, s, s);
+}
+
+/** Adds the photo normal to the wall (outside windows) and gives every pane its own slight tilt. */
+function finishNormals(nrm, style, photoNormal, reps, r) {
+  const S = nrm.width;
+  const C = S / N;
+  const [wx, wy, ww, wh] = WINDOW[style] ?? WINDOW.concrete;
+  const ctx = nrm.getContext('2d');
+  if (photoNormal) {
+    const pc = canvas(S, S);
+    const pg = pc.getContext('2d');
+    tileImage(pg, photoNormal, S, reps);
+    pg.fillStyle = 'rgb(128,128,255)';
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) pg.fillRect((i + wx) * C, (j + wy) * C, ww * C, wh * C);
+    const a = ctx.getImageData(0, 0, S, S);
+    const b = pg.getImageData(0, 0, S, S).data;
+    const d = a.data;
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] += b[i] - 128;
+      d[i + 1] += b[i + 1] - 128;
+    }
+    ctx.putImageData(a, 0, 0);
+  }
+  const tilt = style === 'glass' ? 7 : 4;
+  for (let j = 0; j < N; j++)
+    for (let i = 0; i < N; i++) {
+      ctx.fillStyle = `rgb(${Math.round(128 + (r() - 0.5) * tilt)},${Math.round(128 + (r() - 0.5) * tilt)},255)`;
+      const inset = 4 * (S / 256);
+      ctx.fillRect((i + wx) * C + inset, (j + wy) * C + inset, ww * C - 2 * inset, wh * C - 2 * inset);
+    }
+}
 
 function drawFacade(style, seed, S = BASE_TILE) {
   const r = rng(seed);
@@ -133,7 +179,19 @@ function drawFacade(style, seed, S = BASE_TILE) {
   q.fillRect(0, 0, S, S);
 
   // ---------------------------------------------------------------- wall surface
-  if (style === 'brick') {
+  const photo = photos[style];
+  const reps = PHOTO_REPS[style] ?? 4;
+  if (photo?.color) {
+    tileImage(g, photo.color, S, reps);
+    if (photo.rough) {
+      q.globalCompositeOperation = 'multiply';
+      q.globalAlpha = 0.45;
+      tileImage(q, photo.rough, S, reps);
+      q.globalCompositeOperation = 'source-over';
+      q.globalAlpha = 1;
+    }
+  }
+  if (style === 'brick' && !photo?.color) {
     const bh = 8 * px,
       bw = 16 * px;
     // individual brick tone + height variation
@@ -171,7 +229,7 @@ function drawFacade(style, seed, S = BASE_TILE) {
   } else if (style === 'industrial') {
     // corrugated metal cladding: ribs every 6 px (base scale)
     const pitch = 6 * px;
-    for (let x = 0; x < S; x += pitch) {
+    for (let x = 0; !photo?.color && x < S; x += pitch) {
       g.fillStyle = 'rgba(0,0,0,0.08)';
       g.fillRect(x, 0, 2 * px, S);
       h.fillStyle = grey(150);
@@ -221,7 +279,7 @@ function drawFacade(style, seed, S = BASE_TILE) {
       h.fillRect(0, i * C, S, 1.5 * px);
     }
     // pores: small dark pits in albedo + height
-    const pores = 260 * px * px;
+    const pores = photo?.color ? 0 : 260 * px * px;
     for (let i = 0; i < pores; i++) {
       const x = r() * S,
         y = r() * S,
@@ -253,7 +311,8 @@ function drawFacade(style, seed, S = BASE_TILE) {
         hh = wh * C;
       // glass: darker than the old baked look (the env map now supplies the sky reflection)
       const grd = g.createLinearGradient(x, y, x + w, y + hh);
-      const tint = style === 'glass' ? [34, 58, 78] : [30, 42, 54];
+      // the curtain wall is a tinted mirror: a lighter albedo, so the sky reflection reads
+      const tint = style === 'glass' ? [88, 108, 122] : [30, 42, 54];
       const k = 0.8 + r() * 0.4;
       grd.addColorStop(0, `rgb(${tint[0] * k + 28},${tint[1] * k + 34},${tint[2] * k + 42})`);
       grd.addColorStop(1, `rgb(${tint[0] * k},${tint[1] * k},${tint[2] * k})`);
@@ -297,7 +356,7 @@ function drawFacade(style, seed, S = BASE_TILE) {
         h.fillRect(x - px, y - 2 * px, w + 2 * px, 2 * px);
       }
       // lit windows at night
-      if (r() < 0.38) {
+      if (r() < 0.3) {
         const warm = r();
         e.fillStyle = warm < 0.7 ? `rgb(255,${200 + r() * 40},${120 + r() * 50})` : 'rgb(190,215,255)';
         e.fillRect(x + px, y + px, w - 2 * px, hh - 2 * px);
@@ -360,11 +419,12 @@ function drawFacade(style, seed, S = BASE_TILE) {
     }
   }
 
-  noise(g, S, S, 14, r);
-  noise(h, S, S, style === 'concrete' || style === 'brick' ? 26 : 8, r);
-  noise(q, S, S, 10, r);
+  noise(g, S, S, photo?.color ? 6 : 14, r);
+  noise(h, S, S, !photo?.color && (style === 'concrete' || style === 'brick') ? 26 : 4, r);
+  noise(q, S, S, 6, r);
   const strength = { glass: 1.2, concrete: 2.2, brick: 2.6, industrial: 2.4 }[style] ?? 2;
   const nrm = heightToNormal(hgt, strength);
+  finishNormals(nrm, style, photo?.normal, reps, r);
   return { map, emi, rgh, nrm };
 }
 
@@ -406,7 +466,9 @@ function patchFacade(m, grime) {
       .replace(
         '#include <roughnessmap_fragment>',
         '#include <roughnessmap_fragment>\n\troughnessFactor = clamp( roughnessFactor * ( 1.0 - 0.45 * uWet ), 0.03, 1.0 );',
-      );
+      )
+      // lit windows: the night exposure is opened up, so hold the emissive back
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n\ttotalEmissiveRadiance *= 0.38;');
   };
   m.customProgramCacheKey = () => 'hs-facade-v1';
 }

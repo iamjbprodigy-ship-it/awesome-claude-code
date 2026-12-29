@@ -173,7 +173,34 @@ function roadSurface(q, W0, H0, aniso) {
     ctx.restore();
   }
   ctx.globalCompositeOperation = 'source-over';
+  breakUpPuddles(ctx, W, H, rng);
   return finish(c, { aniso, srgb: false });
+}
+
+/** Multiplies the puddle channel (R) by two octaves of value noise, so pools get ragged shores. */
+function breakUpPuddles(ctx, W, H, rng) {
+  const img = ctx.getImageData(0, 0, W, H);
+  const d = img.data;
+  const G = 64;
+  const grid = Float32Array.from({ length: G * G }, () => rng());
+  const at = (x, y) => {
+    const x0 = Math.floor(x), y0 = Math.floor(y);
+    const sx = x - x0, sy = y - y0;
+    const fx = sx * sx * (3 - 2 * sx), fy = sy * sy * (3 - 2 * sy);
+    const g = (i, j) => grid[((j % G) * G) + (i % G)];
+    const a = g(x0, y0) + (g(x0 + 1, y0) - g(x0, y0)) * fx;
+    const b = g(x0, y0 + 1) + (g(x0 + 1, y0 + 1) - g(x0, y0 + 1)) * fx;
+    return a + (b - a) * fy;
+  };
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      if (!d[i]) continue;
+      // whole grid cells per tile height, so the mask still wraps along v
+      const n = 0.65 * at((x / H) * 16, (y / H) * 16) + 0.35 * at((x / H) * 64, (y / H) * 64);
+      d[i] = Math.min(255, d[i] * Math.max(0, n * 2.4 - 0.2));
+    }
+  ctx.putImageData(img, 0, 0);
 }
 
 function pavingSurface(q, S0, n, aniso) {
@@ -207,6 +234,7 @@ function pavingSurface(q, S0, n, aniso) {
     ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
   }
   ctx.globalCompositeOperation = 'source-over';
+  breakUpPuddles(ctx, S, S, rng);
   return finish(c, { aniso, srgb: false });
 }
 

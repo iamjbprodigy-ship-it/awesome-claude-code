@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { HeroModel } from '../player/HeroModel.js';
+import { skinHero } from '../player/HeroSkin.js';
 
 /**
  * Procedural enemy models (original designs, no external IP).
- *  - makeThug(): "Rift Syndicate" street enforcer — HeroModel w/ dark jacket, crimson accents, visor + energy pistol.
+ *  - makeThug(): "Rift Syndicate" street enforcer — skinned body (public/assets/heroes/thug.glb) on the HeroModel rig,
+ *    dark jacket, crimson accents, visor + energy pistol.
  *  - makeMech(scale, palette): bipedal robot. scale 1 = "Warden" (2.5 m), scale ~3.2 = "Colossus" boss (8 m).
  *    Feet at y=0, front = +Z. Returns { group, parts, materials, animate(dt, speed, t), muzzle(out), eye(out), core }
  */
@@ -23,6 +25,7 @@ export function makeThug() {
   );
   visor.position.set(0, 0.14, 0.13);
   p.neck.add(visor);
+  model.visor = visor;
   // energy pistol in right hand
   const gun = new THREE.Group();
   const gm = new THREE.MeshStandardMaterial({ color: 0x2b2b30, metalness: 0.7, roughness: 0.35 });
@@ -40,6 +43,8 @@ export function makeThug() {
   model.group.traverse((o) => {
     if (o.isMesh) o.castShadow = true;
   });
+  // skinned body (shared geometry + texture); the gun and visor ride the skeleton. Falls back to the mannequin.
+  skinHero(model, 'thug');
   return model;
 }
 

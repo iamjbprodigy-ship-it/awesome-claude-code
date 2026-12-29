@@ -246,6 +246,7 @@ export class HeroMotion {
       rollT = clamp(-aR * 0.01, -0.2, 0.2) * prof.bank;
     }
     pitchT += this.lunge;
+    if (m.skin && gnd) pitchT *= 0.45; // library clips already lean into runs and punches
     const pitch = this.sPitch.step(pitchT, dt);
     const roll = this.sRoll.step(rollT, dt);
 
@@ -284,7 +285,7 @@ export class HeroMotion {
     if (gnd) {
       const ph = m.phase ?? 0;
       const moving = Math.min(speed / 2, 1);
-      if (moving > 0.02) {
+      if (moving > 0.02 && !m.skin) {
         const run = THREE.MathUtils.smoothstep(speed, 2.5, 6);
         const amp = (0.012 + 0.03 * run) * moving * prof.bob;
         this._add(P.hips, 3, amp * Math.cos(2 * ph) * (1 - 2 * run));
@@ -360,7 +361,7 @@ export class CapeSim {
     this.R = s.rows;
     this.C = s.cols;
     this.mesh = model.cape;
-    this.torso = model.parts.torso;
+    this.torso = model.capeAnchor ?? model.parts.torso;
     const n = (this.R + 1) * (this.C + 1);
     this.pos = new Float32Array(n * 3);
     this.prev = new Float32Array(n * 3);
@@ -392,6 +393,7 @@ export class CapeSim {
     const pos = this.pos,
       prev = this.prev;
     const g = model.group;
+    if (model.capeAnchor) this.torso = model.capeAnchor;
     g.updateMatrixWorld(true);
     const M = this.torso.matrixWorld;
     const scale = g.scale.x || 1;

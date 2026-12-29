@@ -4,6 +4,7 @@ import { DestructibleBuilding, greedyBoxes } from './destruction/DestructibleBui
 import { DebrisSystem } from './destruction/Debris.js';
 import { PropSystem } from './destruction/Props.js';
 import { GeoBuilder } from './destruction/GeoBuilder.js';
+import { InstancePool } from './destruction/InstancePool.js';
 import { createFacadeMaterial, createConcreteTexture } from './destruction/textures.js';
 
 /**
@@ -13,7 +14,8 @@ import { createFacadeMaterial, createConcreteTexture } from './destruction/textu
  *   destruction.update(dt)             collapses, chunk impacts, debris budget, mesh/collider rebuilds, night lights
  *   destruction.findGrabbable(pos, radius) -> { obj, entry, body, mass, mesh, kind } | null
  *   destruction.grab(item) -> { setTransform(pos, quat) }; holdAt(item, pos, quat); release(item, velocity)
- *   destruction.spawnCar(pos, yaw, color) -> prop   (Traffic hands wrecked cars over)
+ *   destruction.spawnCar(pos, yaw, color, variant) -> prop   (Traffic hands wrecked cars over;
+ *                                      yaw = heading of the car's +x axis)
  *   destruction.stats                  { debrisCount, destroyedBuildings, collapses, props }
  *
  * Intact buildings are drawn as merged per-style meshes in 160 m tiles (few draw calls). The first time a
@@ -55,6 +57,10 @@ export class Destruction {
     this.group.name = 'destruction';
     game.scene.add(this.group);
 
+    const ac = game.world?.models?.aircon;
+    const maxAc = this.budget.aircons;
+    if (ac && maxAc) this.acPool = new InstancePool(game.scene, ac.geometry.clone().translate(0, -0.35, 0), ac.material, 256, { maxCapacity: maxAc });
+
     this.debris = new DebrisSystem(this);
     this.props = new PropSystem(this);
 
@@ -68,6 +74,7 @@ export class Destruction {
       b.tile = tile;
     });
     for (const t of this.tiles.values()) this._buildTile(t);
+    for (const b of this.buildings) b.syncAircons();
 
     try {
       this.props.populate(this.buildings);
@@ -333,9 +340,9 @@ export class Destruction {
     if (p && !p.wrecked && !this.explosions.includes(p)) this.explosions.push(p);
   }
 
-  spawnCar(pos, yaw = 0, color) {
+  spawnCar(pos, yaw = 0, color, variant) {
     const y = this.game.world?.groundHeightAt?.(pos.x, pos.z) ?? 0;
-    return this.props.create('car', { x: pos.x, y, z: pos.z }, yaw, { color, awake: true });
+    return this.props.create('car', { x: pos.x, y, z: pos.z }, yaw, { color, variant, awake: true });
   }
 
   // ------------------------------------------------------------------ grabbing

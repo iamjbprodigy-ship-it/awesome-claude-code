@@ -3,6 +3,7 @@ import { buildLayout, C } from './city/layout.js';
 import { SkySystem } from './city/sky.js';
 import { makeWaterMaterial } from './city/water.js';
 import { buildScenery } from './city/scenery.js';
+import { loadCityModels } from './destruction/models.js';
 
 /**
  * City — owned by the World agent. A seeded, procedural ~1.2 x 1.2 km comic-book metropolis.
@@ -33,6 +34,7 @@ import { buildScenery } from './city/scenery.js';
  *   city.parkingSpots     Array<{ position, rotationY }> — curbside parking-lane spots (rotationY: +z of the
  *                          object faces the direction of travel of that side).
  *   city.trees            { trunks: InstancedMesh, crowns: InstancedMesh, count } (static, have colliders)
+ *   city.models           loaded CC0 props / foliage (destruction/models.js); entries may be null
  *   city.spawnPoint       Vector3 feet position on the downtown avenue, facing north (camera yaw 0)
  *   city.bounds           { min: Vector3, max: Vector3 } playable area
  *   city.groundHeightAt(x,z)  solid surface height: 0 on land / bridges / piers, C.BED (-5) under water
@@ -99,6 +101,7 @@ export class City {
     this.sun = sky.sun;
     this.hemi = sky.hemi;
 
+    this.models = await loadCityModels(); // real CC0 props / foliage; null entries keep procedural
     buildScenery(this, L, sky);
 
     this.setTimeOfDay(this.timeOfDay);

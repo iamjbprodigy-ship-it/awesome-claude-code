@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { G, groups } from '../../core/Physics.js';
 import { InstancePool } from './InstancePool.js';
+import { VARIANTS, vehicleGeometry, carMaterial, carUniforms, pickVariant, paintFor } from './vehicles.js';
 
 const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
@@ -29,25 +30,43 @@ const box = (w, h, d, color, x, y, z) => part(new THREE.BoxGeometry(w, h, d), co
 const cyl = (rt, rb, h, color, x, y, z, seg = 8) => part(new THREE.CylinderGeometry(rt, rb, h, seg), color, x, y, z);
 const merge = (parts) => mergeGeometries(parts, false);
 
-function carGeo() {
-  const PAINT = 0xffffff;
-  const parts = [
-    box(4.4, 0.62, 1.8, PAINT, 0, -0.06, 0),
-    box(2.3, 0.44, 1.64, 0x2a3440, -0.15, 0.46, 0),
-    box(2.1, 0.08, 1.6, PAINT, -0.15, 0.71, 0),
-    box(4.5, 0.12, 1.84, 0x222222, 0, -0.33, 0),
-    box(0.06, 0.14, 0.35, 0xfff3c4, 2.21, 0.06, 0.6),
-    box(0.06, 0.14, 0.35, 0xfff3c4, 2.21, 0.06, -0.6),
-    box(0.06, 0.14, 0.35, 0xff2a1a, -2.21, 0.08, 0.6),
-    box(0.06, 0.14, 0.35, 0xff2a1a, -2.21, 0.08, -0.6),
-  ];
-  for (const x of [1.35, -1.35])
-    for (const z of [0.8, -0.8]) {
-      const w = new THREE.CylinderGeometry(0.36, 0.36, 0.26, 10);
-      w.rotateX(Math.PI / 2);
-      parts.push(part(w, 0x151515, x, -0.36, z));
-    }
-  return merge(parts);
+function carGeo(variant = 'sedan') {
+  return vehicleGeometry(variant).clone().translate(0, -0.72, 0);
+}
+
+/** Loaded model (ground at y = 0) re-centred on the collider centre. */
+function fitted(model, halfY, scale = 1) {
+  return model.geometry.clone().scale(scale, scale, scale).translate(0, -halfY, 0);
+}
+
+function binGeo() {
+  return merge([cyl(0.27, 0.24, 0.86, 0x55595e, 0, -0.03, 0, 12), cyl(0.3, 0.3, 0.07, 0x3d4044, 0, 0.43, 0, 12)]);
+}
+
+function barrierGeo() {
+  return merge([box(1.54, 0.5, 0.3, 0x9a968e, 0, 0.14, 0), box(1.54, 0.3, 0.6, 0x8d8981, 0, -0.26, 0)]);
+}
+
+/** Swap a procedural prop for its real model. Returns { geometry, material } or null. */
+function modelFor(sys, type) {
+  const m = sys.game.world?.models;
+  if (!m) return null;
+  if (type === 'hydrant' && m.hydrant) return { geometry: fitted(m.hydrant, 0.42, 1.05), material: m.hydrant.material };
+  if (type === 'bin' && m.trashcan) return { geometry: fitted(m.trashcan, 0.46), material: m.trashcan.material };
+  if (type === 'barrier' && m.barrier) return { geometry: fitted(m.barrier, 0.41), material: m.barrier.material };
+  if (type === 'bench' && m.bench) return { geometry: fitted(m.bench, 0.43), material: m.bench.material };
+  if (type === 'lamp' && m.lamp) {
+    // lantern post + a small lit bulb inside the lantern head
+    const post = fitted(m.lamp, 2.7, 1.4);
+    const bulb = new THREE.SphereGeometry(0.13, 8, 6).translate(0, 2.3, 0);
+    const flat = (g) => {
+      const o = g.index ? g.toNonIndexed() : g;
+      for (const k of Object.keys(o.attributes)) if (!['position', 'normal', 'uv'].includes(k)) o.deleteAttribute(k);
+      return o;
+    };
+    return { geometry: mergeGeometries([flat(post), flat(bulb)], true), material: [m.lamp.material, sys.bulbMat] };
+  }
+  return null;
 }
 
 function lampGeo() {
@@ -90,6 +109,8 @@ function crateGeo() {
  */
 export const PROP_TYPES = {
   car: { half: [2.2, 0.72, 0.9], mass: 1450, hp: 1500, friction: 0.9, restitution: 0.08, geo: carGeo },
+  bin: { half: [0.3, 0.46, 0.3], mass: 28, hp: 900, friction: 0.5, restitution: 0.25, geo: binGeo },
+  barrier: { half: [0.77, 0.41, 0.3], mass: 650, hp: 2500, friction: 0.9, geo: barrierGeo, shatter: 0x9a968e },
   lamp: { half: [0.12, 3.6, 0.12], mass: 180, hp: 900, fixed: true, snap: 320, snapMomentum: 5000, geo: lampGeo, glow: true },
   tlight: { half: [0.15, 2.8, 0.15], mass: 240, hp: 1100, fixed: true, snap: 420, snapMomentum: 7000, geo: tlightGeo, glow: true },
   hydrant: { half: [0.2, 0.42, 0.2], mass: 110, hp: 500, fixed: true, snap: 260, snapMomentum: 3000, geo: hydrantGeo, water: true },
@@ -98,7 +119,6 @@ export const PROP_TYPES = {
   crate: { half: [0.55, 0.55, 0.55], mass: 60, hp: 220, friction: 0.6, geo: crateGeo, shatter: 0x9b7445 },
 };
 
-const CAR_PAINT = [0xb3221c, 0x1d4f9c, 0xe8e8e8, 0x202020, 0x8a8f96, 0xd9a21b, 0x2c6b3f, 0x6b1f6b, 0xc65a1e, 0x4a6e8f];
 const WOOD = { density: 650, friction: 0.6, restitution: 0.1 };
 const STEEL = { density: 7800, friction: 0.5, restitution: 0.1 };
 
@@ -112,15 +132,26 @@ export class PropSystem {
     this.pools = {};
     const shadows = sys.budget.shadows;
     this.mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6, metalness: 0.25 });
-    this.carMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.35, metalness: 0.45 });
     this.glowMat = new THREE.MeshStandardMaterial({ vertexColors: true, emissive: 0xffe2a0, emissiveIntensity: 0.3, roughness: 0.4 });
     this.signalMat = new THREE.MeshStandardMaterial({ vertexColors: true, emissive: 0xffffff, emissiveIntensity: 0.6, roughness: 0.4 });
+    this.bulbMat = new THREE.MeshStandardMaterial({ color: 0xfff1c8, emissive: 0xffd890, emissiveIntensity: 0.3, roughness: 0.3 });
+    this.defs = {};
+    const add = (key, geo, material, castShadow) => {
+      this.pools[key] = new InstancePool(this.game.scene, geo, material, 16, { maxCapacity: 4096, castShadow: shadows && castShadow });
+    };
     for (const [type, def] of Object.entries(PROP_TYPES)) {
-      const geo = def.geo();
-      let material = type === 'car' ? this.carMat : this.mat;
+      this.defs[type] = def;
+      if (type === 'car') {
+        for (const v of VARIANTS) add('car:' + v, carGeo(v), carMaterial(), true);
+        continue;
+      }
+      const model = modelFor(this, type);
+      if (model && type === 'lamp') this.defs[type] = { ...def, half: [0.12, 2.7, 0.12] };
+      if (model && type === 'bench') this.defs[type] = { ...def, half: [1.2, 0.43, 0.32] };
+      let material = this.mat;
       if (type === 'lamp') material = [this.mat, this.glowMat];
       if (type === 'tlight') material = [this.mat, this.signalMat];
-      this.pools[type] = new InstancePool(this.game.scene, geo, material, 16, { maxCapacity: 4096, castShadow: shadows && type !== 'hydrant' });
+      add(type, model?.geometry ?? def.geo(), model?.material ?? material, type !== 'hydrant');
     }
     this.burning = new Set();
     this.spraying = new Set();
@@ -134,9 +165,10 @@ export class PropSystem {
    * opts: { color, awake, velocity }
    */
   create(type, pos, rotY = 0, opts = {}) {
-    const def = PROP_TYPES[type];
+    const def = this.defs[type];
     const { R, physics } = this.game;
-    const pool = this.pools[type];
+    const variant = type === 'car' ? (opts.variant ?? pickVariant()) : null;
+    const pool = this.pools[variant ? 'car:' + variant : type];
     const idx = pool.alloc();
     if (idx < 0) return null;
     const half = def.half;
@@ -155,10 +187,11 @@ export class PropSystem {
       .setCollisionGroups(groups(G.PROP));
     if (fixed) cd.setActiveEvents(R.ActiveEvents.COLLISION_EVENTS);
     const collider = physics.world.createCollider(cd, body);
-    const color = new THREE.Color(opts.color ?? (type === 'car' ? CAR_PAINT[(Math.random() * CAR_PAINT.length) | 0] : 0xffffff));
+    const color = new THREE.Color(opts.color ?? (variant ? paintFor(variant) : 0xffffff));
     const p = {
       kind: 'prop',
       type,
+      variant,
       def,
       body,
       collider,
@@ -234,6 +267,8 @@ export class PropSystem {
       bench: Math.round(18 * k),
       dumpster: Math.round(12 * k),
       crate: Math.round(18 * k),
+      bin: Math.round(26 * k),
+      barrier: Math.round(12 * k),
     };
     const spawn = this.game.world.spawnPoint ?? new THREE.Vector3();
     const occ = new Set();
@@ -266,8 +301,9 @@ export class PropSystem {
       return true;
     };
 
-    // 1) roads: parked cars along both curbs
-    const roads = parseRoads(this.game.world.roads);
+    // 1) roads: parked cars along both curbs, nearest the spawn first so the budget is spent where the player is
+    const mid = (r) => ((r.a.x + r.b.x) / 2 - spawn.x) ** 2 + ((r.a.z + r.b.z) / 2 - spawn.z) ** 2;
+    const roads = parseRoads(this.game.world.roads).sort((a, b) => mid(a) - mid(b));
     const rnd = mulberry(1234);
     for (const r of roads) {
       const dx = r.b.x - r.a.x,
@@ -311,7 +347,7 @@ export class PropSystem {
         // sidewalk furniture ~2.2 m out
         for (let a = -L / 2 + 3; a < L / 2 - 2; a += 7 + rnd() * 6) {
           const r = rnd();
-          const type = r < 0.35 ? 'lamp' : r < 0.5 ? 'hydrant' : r < 0.68 ? 'bench' : r < 0.8 ? 'dumpster' : r < 0.9 ? 'crate' : 'tlight';
+          const type = r < 0.28 ? 'lamp' : r < 0.4 ? 'hydrant' : r < 0.55 ? 'bench' : r < 0.7 ? 'bin' : r < 0.78 ? 'barrier' : r < 0.86 ? 'dumpster' : r < 0.93 ? 'crate' : 'tlight';
           if (type === 'crate' && b.style !== 'industrial' && rnd() < 0.6) continue;
           b.toWorld(local(a, type === 'lamp' || type === 'tlight' ? 3.2 : 2.0).x, 0, tmp.z, _v);
           place(type, _v.x, _v.z, type === 'lamp' || type === 'tlight' ? facing : edgeRot, 1);
@@ -494,6 +530,8 @@ export class PropSystem {
 
   setNight(nf) {
     this.glowMat.emissiveIntensity = 0.15 + nf * 2.5;
+    this.bulbMat.emissiveIntensity = 0.3 + nf * 5;
+    carUniforms.uNight.value = nf;
   }
 }
 

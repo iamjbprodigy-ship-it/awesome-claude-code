@@ -1,9 +1,12 @@
 import * as THREE from 'three';
-import { surfaceUniforms, rebuildFacadeTextures } from './destruction/textures.js';
+import { surfaceUniforms, rebuildFacadeTextures, setFacadePhoto } from './destruction/textures.js';
+import { loadTexture } from '../core/Assets.js';
 import { decalAtlas } from './city/textures.js';
 
 /**
  * Surfaces — owned by the Building Surfaces agent (Team 2).
+ *   - Photo PBR surfaces (public/assets/surfaces, see CREDITS.md there): road, paving, grass, roofs,
+ *     walls and broken concrete. Loaded in the background; the canvas textures stay if a file fails.
  *   - Quality tiering of building surface maps (512 px facades on high, no normal maps on low,
  *     concrete pore normals on structure/debris on medium+).
  *   - Wet streets: reads game.weather.wet (0..1) each frame. Road + paving become PBR on medium/high
@@ -59,6 +62,94 @@ function patchGround(m) {
   m.customProgramCacheKey = () => 'hs-ground-v1|' + (prevKey ? prevKey() : '');
 }
 
+// metres covered by one repeat of each photo
+const TILE = { asphalt: 4.5, paving: 3.6, grass: 3.5, roof: 4 };
+
+/** { color, normal, rough } textures of one set, or null if the colour map is missing. */
+async function loadSet(name, pbr, aniso) {
+  const file = (k) => `surfaces/${name}_${k}.webp`;
+  const [color, normal, rough] = await Promise.all([
+    loadTexture(file('color'), { color: true }),
+    pbr ? loadTexture(file('normal')) : null,
+    pbr ? loadTexture(file('rough')) : null,
+  ]);
+  if (!color) return null;
+  for (const t of [color, normal, rough]) if (t) t.anisotropy = aniso;
+  return { color, normal, rough };
+}
+
+/**
+ * World-space photo mapping on top of an existing ground material. 'road' keeps the canvas atlas for the
+ * painted markings only; 'ground' replaces the map; 'roof' only touches high upward faces (flat roofs).
+ * Sides of boxes (curbs, parapets) are projected sideways so they don't smear.
+ */
+function patchPhoto(m, set, mode, tile) {
+  const std = m.isMeshStandardMaterial;
+  const n = std ? set.normal : null;
+  const r = std ? set.rough : null;
+  const prev = m.onBeforeCompile;
+  const prevKey = m.customProgramCacheKey?.bind(m);
+  const key = `hs-photo-${mode}${n ? 'n' : ''}${r ? 'r' : ''}|`;
+  m.onBeforeCompile = (shader, renderer) => {
+    if (prev && prev !== THREE.Material.prototype.onBeforeCompile) prev.call(m, shader, renderer);
+    shader.uniforms.uPhoto = { value: set.color };
+    shader.uniforms.uPhotoN = { value: n };
+    shader.uniforms.uPhotoR = { value: r };
+    shader.uniforms.uPhotoScale = { value: 1 / tile };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vSurfW;\nvarying vec3 vSurfN;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\n\tvSurfW = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;\n\tvSurfN = mat3( modelMatrix ) * vec3( normal );',
+      );
+    const sample = [
+      '\tvec3 surfNw = normalize( vSurfN );',
+      '\tfloat surfFlat = step( 0.6, abs( surfNw.y ) );',
+      '\tvec2 surfUv = mix( vec2( vSurfW.x + vSurfW.z, vSurfW.y ), vSurfW.xz, surfFlat ) * uPhotoScale;',
+      '\tvec3 surfTex = texture2D( uPhoto, surfUv ).rgb;',
+      // large-scale variation from the same photo hides the repeat
+      '\tfloat surfMacro = 0.55 + 0.45 * texture2D( uPhoto, surfUv * 0.093 + 0.31 ).g / max( textureLod( uPhoto, surfUv, 12.0 ).g, 0.01 );',
+      '\tsurfTex *= surfMacro;',
+    ];
+    if (mode === 'road') {
+      sample.push(
+        '#ifdef USE_MAP',
+        '\tvec4 surfAtlas = texture2D( map, vMapUv );',
+        '\tfloat surfPaint = smoothstep( 0.12, 0.4, surfAtlas.g );',
+        '\tfloat surfGrain = clamp( surfTex.g / max( textureLod( uPhoto, surfUv, 12.0 ).g, 0.01 ), 0.5, 1.5 );',
+        '\tdiffuseColor.rgb *= mix( surfTex, surfAtlas.rgb * mix( 1.0, surfGrain, 0.6 ), surfPaint );',
+        '#endif',
+      );
+    } else if (mode === 'ground') {
+      sample.push('\tdiffuseColor.rgb *= surfTex;');
+    } else {
+      sample.push('\tfloat surfRoof = step( 0.9, surfNw.y ) * step( 3.0, vSurfW.y );', '#ifdef USE_MAP', '\tif ( surfRoof > 0.5 ) diffuseColor.rgb = diffuse * surfTex * 1.6;', '#endif');
+    }
+    const gate = mode === 'roof' ? 'surfRoof' : 'surfFlat';
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nvarying vec3 vSurfW;\nvarying vec3 vSurfN;\nuniform sampler2D uPhoto;\nuniform sampler2D uPhotoN;\nuniform sampler2D uPhotoR;\nuniform float uPhotoScale;',
+      )
+      // the roof keeps the material's own map sample; the others replace it
+      .replace('#include <map_fragment>', (mode === 'roof' ? '#include <map_fragment>\n' : '') + sample.join('\n'));
+    if (r) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>\n\tif ( ${gate} > 0.5 ) roughnessFactor = clamp( roughnessFactor * texture2D( uPhotoR, surfUv ).g * 1.15, 0.05, 1.0 );`,
+      );
+    }
+    if (n) {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>\n\tif ( ${gate} > 0.5 && surfNw.y > 0.0 ) {\n\t\tvec3 surfT = texture2D( uPhotoN, surfUv ).xyz * 2.0 - 1.0;\n\t\tnormal = normalize( ( viewMatrix * vec4( surfT.x, surfT.z, surfT.y, 0.0 ) ).xyz );\n\t}`,
+      );
+    }
+  };
+  m.customProgramCacheKey = () => key + (prevKey ? prevKey() : '');
+  m.needsUpdate = true;
+}
+
 export class Surfaces {
   constructor(game) {
     this.game = game;
@@ -89,6 +180,52 @@ export class Surfaces {
       this._off.push(g.events.on('building:collapsed', (e) => this._onCollapse(e)));
     }
     this._applyWet(0);
+    /** resolves when the photo surfaces are in place (or failed and the canvas ones stay) */
+    this.ready = this._loadPhotos(q).catch((e) => console.warn('Surfaces: photo textures disabled', e));
+  }
+
+  // ---------------------------------------------------------------- photo surfaces
+
+  async _loadPhotos(q) {
+    const pbr = q !== 'low';
+    const max = this.game.renderer.capabilities.getMaxAnisotropy();
+    const aniso = Math.min(max, q === 'high' ? 16 : q === 'medium' ? 8 : 4);
+    const names = ['asphalt', 'paving', 'grass', 'roof', 'brick', 'concrete', 'metal'];
+    const sets = await Promise.all(names.map((n) => loadSet(n, pbr, aniso)));
+    const S = Object.fromEntries(names.map((n, i) => [n, sets[i]]));
+
+    const mats = this.game.world?.materials;
+    for (const [kind, name, mode] of [['road', 'asphalt', 'road'], ['pave', 'paving', 'ground'], ['grass', 'grass', 'ground']]) {
+      const mat = mats?.[kind];
+      if (mat && S[name]) patchPhoto(mat, S[name], mode, TILE[name]);
+    }
+
+    const d = this.game.destruction;
+    if (!d) return;
+    if (d.structMat && S.roof) patchPhoto(d.structMat, S.roof, 'roof', TILE.roof);
+    // broken walls, floors and debris: swap the small canvas concrete for the photo
+    const swap = (tex, src) => {
+      if (!tex || !src) return;
+      tex.dispose();
+      tex.image = src.image;
+      tex.needsUpdate = true;
+    };
+    swap(d.concreteTex, S.concrete?.color);
+    swap(d.concreteTex?.userData?.normalMap, S.concrete?.normal);
+
+    let changed = false;
+    for (const [style, name] of [['brick', 'brick'], ['concrete', 'concrete'], ['industrial', 'metal'], ['glass', null]]) {
+      const set = S[name];
+      if (!set) continue;
+      setFacadePhoto(style, { color: set.color.image, normal: set.normal?.image, rough: set.rough?.image });
+      changed = true;
+    }
+    if (!changed || !d.facadeMats) return;
+    for (const m of Object.values(d.facadeMats)) {
+      rebuildFacadeTextures(m, q === 'low' ? 256 : 512, pbr);
+      for (const t of [m.map, m.roughnessMap, m.normalMap]) if (t) t.anisotropy = aniso;
+      await new Promise((r) => setTimeout(r)); // one style per task: no long hitch
+    }
   }
 
   // ---------------------------------------------------------------- buildings
@@ -134,8 +271,8 @@ export class Surfaces {
     for (const kind of ['road', 'pave', 'grass']) {
       let mat = mats[kind];
       if (!mat || !mat.color) continue;
-      const surf = mat.map?.userData?.surface ?? null;
-      const wantPbr = pbr && kind !== 'grass';
+      const surf = kind === 'grass' ? null : (mat.map?.userData?.surface ?? null);
+      const wantPbr = pbr;
       if (wantPbr && !mat.isMeshStandardMaterial) {
         // one-time swap Lambert -> Standard (same maps, same offsets), so wetness can reflect the sky
         const nm = new THREE.MeshStandardMaterial({
@@ -149,7 +286,7 @@ export class Surfaces {
           fog: mat.fog,
           roughness: surf ? 1 : kind === 'road' ? 0.88 : 0.82,
           metalness: 0,
-          envMapIntensity: 0.35,
+          envMapIntensity: 0.6,
         });
         if (surf) nm.roughnessMap = surf;
         nm.name = mat.name || kind;
