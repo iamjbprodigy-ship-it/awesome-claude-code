@@ -3,6 +3,8 @@ import { GeoBuilder } from './GeoBuilder.js';
 import { C } from './layout.js';
 import { roadAtlas, pavingTexture, grassTexture, facadeTextures, ROAD_TILE, PAVE_TILE, GRASS_TILE } from './textures.js';
 import { makeRng } from './rng.js';
+import { patchSurface } from './surface.js';
+import { Foliage } from './foliage.js';
 
 /**
  * Builds every static, non-destructible piece of the city: ground, roads, sidewalks, embankments,
@@ -12,7 +14,7 @@ import { makeRng } from './rng.js';
 const FAR = 3000;
 const ud = (kind) => ({ userData: { type: 'ground', kind } });
 
-export function buildScenery(city, L, sky) {
+export function buildScenery(city, L, sky, envShared) {
   const game = city.game;
   const { scene, physics, renderer } = game;
   const q = game.quality;
@@ -124,8 +126,7 @@ export function buildScenery(city, L, sky) {
   wall(-FAR, C.SHORE_Z, C.RIVER_X0, C.SHORE_Z, C.BED, 0);
   wall(C.RIVER_X1, C.SHORE_Z, FAR, C.SHORE_Z, C.BED, 0);
   wall(FAR, C.FAR_SHORE_Z, -FAR, C.FAR_SHORE_Z, C.BED, 0);
-  water.quadXZ(C.RIVER_X0, -FAR, C.RIVER_X1, C.SHORE_Z, C.WATER_LEVEL, 0xffffff);
-  water.quadXZ(-FAR, C.SHORE_Z, FAR, C.FAR_SHORE_Z, C.WATER_LEVEL, 0xffffff);
+  // (river + bay surface: the camera-following Water grid in water.js)
 
   const land = (x0, x1, z0, z1, top, bottom, kind) =>
     physics.addStaticBox(new THREE.Vector3((x0 + x1) / 2, (top + bottom) / 2, (z0 + z1) / 2), new THREE.Vector3(x1 - x0, top - bottom, z1 - z0), ud(kind));
@@ -183,13 +184,21 @@ export function buildScenery(city, L, sky) {
   const roadTex = roadAtlas(q, aniso);
   const paveTex = pavingTexture(q, aniso);
   const grassTex = grassTexture(q, aniso);
+  const pbr = q !== 'low'; // medium/high: PBR ground so rain makes it glossy and reflect the sky
   const mats = {
-    road: new THREE.MeshLambertMaterial({ map: roadTex }),
-    pave: new THREE.MeshLambertMaterial({ map: paveTex, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
+    road: pbr ? new THREE.MeshStandardMaterial({ map: roadTex, roughness: 0.92, metalness: 0 }) : new THREE.MeshLambertMaterial({ map: roadTex }),
+    pave: pbr
+      ? new THREE.MeshStandardMaterial({ map: paveTex, vertexColors: true, roughness: 0.88, metalness: 0, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })
+      : new THREE.MeshLambertMaterial({ map: paveTex, vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
     grass: new THREE.MeshLambertMaterial({ map: grassTex, vertexColors: true }),
     steel: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.4 }),
-    water: sky.waterMaterial,
+    water: city.water.material,
+    fountain: city.water.fountainMaterial,
   };
+  patchSurface(mats.road, 'road', envShared);
+  patchSurface(mats.pave, 'pave', envShared);
+  patchSurface(mats.grass, 'grass', envShared);
+  patchSurface(mats.steel, 'steel', envShared);
   const add = (gb, mat, name, cast, receive) => {
     if (!gb.triCount) return null;
     const m = new THREE.Mesh(gb.build(), mat);
@@ -205,10 +214,12 @@ export function buildScenery(city, L, sky) {
   add(pave, mats.pave, 'paving', false, true);
   add(grass, mats.grass, 'grass', false, true);
   add(steel, mats.steel, 'bridges', true, true);
-  add(water, mats.water, 'water', false, false);
+  add(water, mats.fountain, 'fountain-water', false, false);
+  group.add(city.water.mesh);
 
-  // ------------------------------------------------------------------ trees (instanced)
-  buildTrees(city, L, group, physics, q, shadows);
+  // ------------------------------------------------------------------ foliage: trees, grass, bushes, rocks
+  city.foliage = new Foliage(city, L, group, envShared);
+  city.trees = { trunks: city.foliage.trunks, crowns: city.foliage.crowns, count: city.foliage.trees.length };
 
   // ------------------------------------------------------------------ distant skyline
   city.backdropMaterial = buildBackdrop(group, q);
@@ -279,38 +290,6 @@ function buildBridge(b, pave, steel, physics, statics) {
       steel.box(x0 + len * t, y, Z, 0.8, 0.8, dw - 1.2, ARCH);
     }
   }
-}
-
-function buildTrees(city, L, group, physics, q, shadows) {
-  const n = L.trees.length;
-  if (!n) return;
-  const trunkGeo = new THREE.CylinderGeometry(0.16, 0.26, 3.2, 6).translate(0, 1.6, 0);
-  const crownGeo = new THREE.IcosahedronGeometry(1, q === 'low' ? 0 : 1);
-  const trunks = new THREE.InstancedMesh(trunkGeo, new THREE.MeshLambertMaterial({ color: 0x5a4636 }), n);
-  const crowns = new THREE.InstancedMesh(crownGeo, new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true }), n);
-  const greens = [0x4d7a32, 0x5b8a3a, 0x3f6b2c, 0x6c9442, 0x4a7f45, 0x7a8f3a].map((h) => new THREE.Color(h));
-  const m = new THREE.Matrix4(), qd = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3();
-  const rng = makeRng(99);
-  L.trees.forEach((t, i) => {
-    const s = t.s;
-    qd.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, rng() * Math.PI * 2);
-    m.compose(p.set(t.x, 0, t.z), qd, sc.set(s, s, s));
-    trunks.setMatrixAt(i, m);
-    m.compose(p.set(t.x, 3.0 * s + 1.4 * s, t.z), qd, sc.set(2.5 * s * (0.9 + rng() * 0.25), 2.2 * s, 2.5 * s * (0.9 + rng() * 0.25)));
-    crowns.setMatrixAt(i, m);
-    crowns.setColorAt(i, greens[Math.floor(t.hue * greens.length)]);
-    physics.addStaticBox(new THREE.Vector3(t.x, 1.8 * s, t.z), new THREE.Vector3(0.45 * s, 3.6 * s, 0.45 * s), { userData: { type: 'ground', kind: 'tree' } });
-  });
-  for (const im of [trunks, crowns]) {
-    im.castShadow = shadows;
-    im.receiveShadow = shadows;
-    im.instanceMatrix.needsUpdate = true;
-    im.computeBoundingSphere();
-    group.add(im);
-  }
-  trunks.name = 'tree-trunks';
-  crowns.name = 'tree-crowns';
-  city.trees = { trunks, crowns, count: n };
 }
 
 function buildBackdrop(group, q) {

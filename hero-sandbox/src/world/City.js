@@ -1,8 +1,16 @@
 import * as THREE from 'three';
 import { buildLayout, C } from './city/layout.js';
+import './city/atmosphere.js'; // patches fog chunks before any material compiles
 import { SkySystem } from './city/sky.js';
-import { makeWaterMaterial } from './city/water.js';
+import { Water } from './city/water.js';
 import { buildScenery } from './city/scenery.js';
+import { ShadowSystem } from './city/shadows.js';
+import { Weather } from './city/weather.js';
+import { StreetLamps } from './city/lamps.js';
+import { applyCloudShadows } from './city/surface.js';
+
+const _v = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
 
 /**
  * City — owned by the World agent. A seeded, procedural ~1.2 x 1.2 km comic-book metropolis.
@@ -50,6 +58,21 @@ import { buildScenery } from './city/scenery.js';
  *   Events: 'world:nightfall' and 'world:daybreak' when nightFactor crosses 0.5.
  *
  * Static scenery colliders all use physics.addStaticBox with userData { type: 'ground', kind }.
+ *
+ * ENVIRONMENT (lighting / weather / water / foliage — Environment agent)
+ *   city.weather          'clear'|'overcast'|'rain'|'storm' (current target); city.setWeather(name, immediate?)
+ *                          city.autoWeather = false stops automatic changes. URL ?weather=rain.
+ *   city.wetness          0..1 surface wetness (rises while raining, dries slowly) — darken albedo by up to
+ *                          ~45 % and lerp roughness toward ~0.1 in your own materials.
+ *   city.rain             0..1 current rain intensity; city.lightning 0..~1.5 current flash level.
+ *   city.wind             Vector3 (m/s, y = 0) incl. gusts — foliage, flags, smoke, debris drift.
+ *   city.waterImpulse(x, z, strength)   ring ripple on the river/bay (0.3 step .. 1 splash .. 3 huge).
+ *   city.sunScreenInfo()  { x, y (0..1 screen uv), visible, intensity, color } for post sun shafts.
+ *   city.cloudShadowUniforms + city.applyCloudShadows(material)   opt-in moving cloud shadows.
+ *   city.lampBroken(position)   turn off the cosmetic light of the lamp at that lamp spot.
+ *   city.foliage.snap(...) / trees break automatically from 'damage' (> 300) and fast heroes (> 30 m/s);
+ *                          emits 'world:treeBroken' { position }. Events: 'world:lightning' { position, distance }.
+ *   Height fog: all materials with fog:true get exponential height fog + sun inscatter (patched chunks).
  */
 export class City {
   constructor(game) {
@@ -95,29 +118,71 @@ export class City {
     const sky = new SkySystem(game);
     this.sky = sky;
     sky.addTo(game.scene);
-    sky.waterMaterial = makeWaterMaterial(sky);
     this.sun = sky.sun;
     this.hemi = sky.hemi;
+    this.cloudShadowUniforms = sky.cloudUniforms;
+    this.env = {
+      cloud: sky.cloudUniforms,
+      uWet: { value: 0 }, uTime: { value: 0 }, uRain: { value: 0 },
+      uWind: { value: new THREE.Vector2(5, 1) }, uHeroPos: { value: new THREE.Vector3(0, -999, 0) },
+      uKeyDir: { value: new THREE.Vector3(0, 1, 0) }, uKeyCol: { value: new THREE.Color() },
+      uGrassFar: { value: game.quality === 'high' ? 110 : 75 },
+    };
+    this.water = new Water(this, sky);
+    sky.waterMaterial = this.water.material; // legacy alias
+    this.weather_ = new Weather(this, sky);
+    this.wind = new THREE.Vector3(5, 0, 1);
 
-    buildScenery(this, L, sky);
+    buildScenery(this, L, sky, this.env);
+    this.shadows = new ShadowSystem(game, sky);
+    this.lamps = new StreetLamps(this);
 
     this.setTimeOfDay(this.timeOfDay);
-    sky.follow(game.camera, this.spawnPoint);
+    sky.follow(game.camera, 0);
+    this.shadows.update(this.spawnPoint);
     try {
       sky.updateEnv(this.timeOfDay, true);
     } catch (e) {
       console.warn('env map disabled', e);
       sky.envEnabled = false;
     }
+    this._heroWasUnder = null;
+  }
+
+  // ---------------------------------------------------------------- environment API
+  get weather() { return this.weather_?.current ?? 'clear'; }
+  get wetness() { return this.weather_?.wetness ?? 0; }
+  get rain() { return this.weather_?.state.rain ?? 0; }
+  get lightning() { return this.weather_?.lightning ?? 0; }
+  get autoWeather() { return this.weather_?.auto ?? false; }
+  set autoWeather(v) { if (this.weather_) this.weather_.auto = !!v; }
+  setWeather(name, immediate = false) { this.weather_?.set(name, immediate); }
+  waterImpulse(x, z, strength = 1) { this.water?.impulse(x, z, strength); }
+  lampBroken(position) { return this.lamps?.broken(position) ?? false; }
+  applyCloudShadows(material) { return applyCloudShadows(material, this.cloudShadowUniforms); }
+
+  /** Sun position on screen for post-process light shafts (see report for the shader formula). */
+  sunScreenInfo(out = {}) {
+    const cam = this.game.camera;
+    const s = this.sunDirection;
+    const p = _v.copy(s).multiplyScalar(1000).add(cam.position).project(cam);
+    const facing = cam.getWorldDirection(_v2).dot(s);
+    out.x = p.x * 0.5 + 0.5;
+    out.y = p.y * 0.5 + 0.5;
+    const onScreen = Math.max(0, 1 - Math.max(0, Math.max(Math.abs(p.x), Math.abs(p.y)) - 1) * 2);
+    const W = this.sky.wx;
+    out.intensity = facing > 0 ? THREE.MathUtils.smoothstep(s.y, -0.02, 0.08) * (1 - W.overcast) * (1 - W.cover * 0.5) * onScreen * Math.min(1, facing * 1.5) : 0;
+    out.visible = out.intensity > 0.01;
+    out.color = this.sky.sunColor;
+    return out;
   }
 
   setTimeOfDay(t) {
     this.timeOfDay = ((t % 1) + 1) % 1;
-    this.sky.setTime(this.timeOfDay);
+    this.sky.setTime(this.timeOfDay, this.time);
     this.sunDirection.copy(this.sky.sunDir);
     this.nightFactor = this.sky.nightFactor;
     if (this.backdropMaterial) this.backdropMaterial.emissiveIntensity = this.nightFactor * 1.3;
-    this.sky.waterMaterial.userData.update(this.time);
     const night = this.nightFactor > 0.5;
     if (this._isNight !== null && night !== this._isNight) {
       this.game.events.emit(night ? 'world:nightfall' : 'world:daybreak', { timeOfDay: this.timeOfDay });
@@ -127,11 +192,48 @@ export class City {
 
   update(dt) {
     this.time += dt;
+    const g = this.game, cam = g.camera;
+    this.weather_.update(dt, cam);
     this.setTimeOfDay(this.timeOfDay + (dt * this.daySpeed) / this.dayLength);
-    const g = this.game;
+    const sky = this.sky;
+    if (this.weather_.lightning > 0) this.hemi.intensity += this.weather_.lightning * 2.2;
     const focus = g.hero ? this._focus.copy(g.hero.position) : this._focus.copy(g.cameraRig?.target ?? this.spawnPoint);
-    this.sky.follow(g.camera, focus);
-    this.sky.updateEnv(this.timeOfDay);
+    sky.follow(cam, dt);
+    this.shadows.update(focus);
+    this.wind.set(this.weather_.wind.x, 0, this.weather_.wind.y);
+
+    const E = this.env, wet = this.weather_.wetness;
+    E.uTime.value = this.time;
+    E.uWet.value = wet;
+    E.uRain.value = this.weather_.state.rain;
+    E.uWind.value.copy(this.weather_.wind);
+    E.uKeyDir.value.copy(sky.lightDir);
+    E.uKeyCol.value.copy(sky.sun.color).multiplyScalar(sky.sun.intensity);
+    if (g.hero?.position) E.uHeroPos.value.copy(g.hero.position);
+    const m = this.materials;
+    if (m?.road?.isMeshStandardMaterial) {
+      m.road.envMapIntensity = 1 + wet * 1.6;
+      m.pave.envMapIntensity = 1 + wet * 1.1;
+    }
+    this.water.update(dt, cam, this.weather_.state.rain);
+    this.foliage?.update(dt);
+    this.lamps.update(dt, this.nightFactor, wet, focus, cam);
+    this._heroSplash();
+    sky.updateEnv(this.timeOfDay);
+  }
+
+  /** Automatic splash ring when the hero crosses the water surface. */
+  _heroSplash() {
+    const h = this.game.hero;
+    if (!h?.position) return;
+    const p = h.position;
+    if (!this.isWater(p.x, p.z)) { this._heroWasUnder = null; return; }
+    const under = p.y < this.waterLevel + 0.2;
+    if (this._heroWasUnder !== null && under !== this._heroWasUnder) {
+      const sp = h.velocity ? Math.abs(h.velocity.y) + h.velocity.length() * 0.2 : 5;
+      this.water.impulse(p.x, p.z, THREE.MathUtils.clamp(sp / 8, 0.4, 3));
+    }
+    this._heroWasUnder = under;
   }
 
   // ---------------------------------------------------------------- queries

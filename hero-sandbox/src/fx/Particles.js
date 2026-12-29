@@ -138,9 +138,9 @@ export class Particles {
         varying vec2 vUv; varying vec2 vUv2; varying float vBlend; varying vec4 vC; varying vec3 vM; varying float vViewZ; varying float vSize;
         ${FOG_FRAG_PARS}
         vec3 blackbody(float T){
-          return vec3(1.0, 0.32, 0.05) * smoothstep(0.0, 0.42, T) * 1.6
-               + vec3(0.7, 0.62, 0.25) * smoothstep(0.3, 0.75, T) * 1.4
-               + vec3(0.8, 0.85, 0.9) * smoothstep(0.7, 1.0, T) * 1.5;
+          return vec3(1.0, 0.25, 0.04) * smoothstep(0.0, 0.45, T) * 1.3
+               + vec3(0.65, 0.5, 0.12) * smoothstep(0.35, 0.8, T) * 1.1
+               + vec3(0.6, 0.65, 0.7) * smoothstep(0.82, 1.0, T) * 0.9;
         }
         void main(){
           vec4 t = texture2D(uMap, vUv);
@@ -151,7 +151,7 @@ export class Particles {
           if (vM.x < 0.5) {
             col = vC.rgb * t.rgb; a = t.a * vC.a;
           } else {
-            float T = t.a * vM.z;
+            float T = t.a * (0.3 + 0.7 * vM.z);
             col = blackbody(T) * vC.rgb;
             // as it cools the flame becomes sooty (dark, alpha-blended)
             a = smoothstep(0.02, 0.35, t.a) * vC.a;

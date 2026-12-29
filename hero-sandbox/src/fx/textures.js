@@ -154,8 +154,9 @@ export function makeSpriteAtlas(cell) {
       const edge = rad[i0] + (rad[i1] - rad[i0]) * (fi - Math.floor(fi));
       const r = Math.hypot(u * (s === 3 ? 0.55 : 1), v);
       const inside = smooth(edge, edge - 0.06 * sc, r);
-      const facet = 0.55 + 0.45 * Math.sign(Math.sin(Math.atan2(v, u) * 2 + s)) * 0.5 + (-u - v) * 0.15;
-      out[0] = out[1] = out[2] = clamp01(facet * (0.85 + fbm(u * 4, v * 4, s, 2) * 0.3));
+      const rim = smooth(edge - 0.25, edge, r);
+      const facet = 0.78 + Math.sin(Math.atan2(v, u) * 1.5 + s * 2) * 0.1 + (-u - v) * 0.12 - rim * 0.25;
+      out[0] = out[1] = out[2] = clamp01(facet * (0.8 + fbm(u * 5, v * 5, s, 3) * 0.4));
       out[3] = inside;
       return out;
     });
@@ -269,7 +270,7 @@ export function makeDecalAtlas(cell) {
       g.stroke();
     };
     const arms = 7;
-    for (let i = 0; i < arms; i++) walk(ox + c, oy + c, (i / arms) * Math.PI * 2 + rnd() * 0.5, c * (0.65 + rnd() * 0.3), cell / 32 + 0.5, 0);
+    for (let i = 0; i < arms; i++) walk(ox + c, oy + c, (i / arms) * Math.PI * 2 + rnd() * 0.5, c * (0.65 + rnd() * 0.3), cell / 14 + 1, 0);
     const gr = g.createRadialGradient(ox + c, oy + c, 0, ox + c, oy + c, c * 0.3);
     gr.addColorStop(0, 'rgba(25,22,20,0.9)');
     gr.addColorStop(1, 'rgba(25,22,20,0)');

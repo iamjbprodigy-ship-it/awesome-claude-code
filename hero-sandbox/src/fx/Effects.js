@@ -217,11 +217,11 @@ export class Effects {
     e.bounce = 0.35;
     e.drag = 0.6;
     if (warm) {
-      e.r0 = 3.2; e.g0 = 2.6 + c.g; e.b0 = 1.6 + c.b;
+      e.r0 = 2.6; e.g0 = 1.7 + c.g * 0.8; e.b0 = 0.9 + c.b;
       e.r1 = 1.2 * Math.max(c.r, 0.6); e.g1 = 0.12; e.b1 = 0.02;
       e.cpow = 0.55;
     } else {
-      e.r0 = 0.6 + c.r * 2.6; e.g0 = 0.6 + c.g * 2.6; e.b0 = 0.6 + c.b * 2.6;
+      e.r0 = 0.25 + c.r * 1.7; e.g0 = 0.25 + c.g * 1.7; e.b0 = 0.25 + c.b * 1.7;
       e.r1 = c.r; e.g1 = c.g; e.b1 = c.b;
     }
     e.ashape = 2;
@@ -470,12 +470,12 @@ export class Effects {
       e.vx = (Math.random() - 0.5) * 0.4; e.vy = s * rnd(1.0, 1.8); e.vz = (Math.random() - 0.5) * 0.4;
       e.mode = MODE_FIRE;
       e.frame = CELL.FLAME; e.frames = CELL.FLAME_N; e.fps = rnd(14, 22);
-      e.s0 = s * rnd(0.9, 1.3); e.s1 = s * rnd(0.35, 0.6);
+      e.s0 = s * rnd(1.2, 1.6); e.s1 = s * rnd(0.5, 0.8);
       e.rot = rnd(-0.2, 0.2);
       e.life = rnd(0.55, 0.85) * Math.sqrt(Math.max(s, 0.3));
       e.drag = 1.2; e.grav = -s * 0.8;
-      e.r0 = 1.05; e.g0 = 0.95; e.b0 = 0.9;
-      e.ashape = 3; e.add0 = 0.95; e.add1 = 0.6;
+      e.r0 = 1.1; e.g0 = 0.8; e.b0 = 0.65;
+      e.ashape = 3; e.add0 = 0.85; e.add1 = 0.5;
       this.particles.emit();
     }
     if (em.smoke) {
@@ -492,7 +492,7 @@ export class Effects {
         e.drag = 0.4; e.grav = -0.35;
         const v = rnd(0.13, 0.2);
         e.r0 = v; e.g0 = v * 0.95; e.b0 = v * 0.9;
-        e.a = 0.6; e.ashape = 1; e.add0 = 0;
+        e.a = 0.7; e.ashape = 1; e.add0 = 0;
         this.particles.emit();
       }
     }
