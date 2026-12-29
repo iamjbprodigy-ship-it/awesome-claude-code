@@ -211,6 +211,34 @@ export const CSS = /* css */ `
 .hs-death p { margin: 0 0 ${U(12)}; font-weight: 700; }
 .hs-death .hs-col { flex-direction: row; justify-content: center; }
 
+/* ---- quiet HUD: health, energy and powers stay; the rest shows only when it changes */
+.hs-meters { gap: ${U(3)}; width: ${U(150)}; }
+.hs-hero-name { font-size: ${U(11)}; }
+.hs-meter { height: ${U(7)}; border-width: 1px; }
+.hs-meter.e { height: ${U(4)}; }
+.hs-meter:not(.x) .hs-meter-label { display: none; }
+.hs-pausebtn { width: ${U(36)}; height: ${U(36)}; font-size: ${U(15)}; border-width: 1px; background: rgba(10,14,26,.4); }
+.hs-xp, .hs-stat { opacity: 0; transition: opacity .4s; }
+.hs-xp.show, .hs-xp.lvup, .hs-stat.show { opacity: 1; }
+.hs-stat .hs-svg + b + .hs-svg, .hs-stat .hs-svg + b + .hs-svg + b { display: none; }
+.hs-speed { font-size: ${U(20)}; transition: opacity .3s; }
+.hs-speed.idle { opacity: 0; }
+.hs-objective { min-width: 0; max-width: ${U(330)}; background: rgba(10,14,26,.55); border-width: 1px; box-shadow: none; transition: opacity .5s; }
+.hs-objective.quiet { opacity: 0; }
+.hs-objective h4 { font-size: ${U(9.5)}; }
+.hs-obj-text { font-size: ${U(11)}; font-weight: 600; }
+.hs-cross { width: ${U(14)}; height: ${U(14)}; opacity: .6; }
+.hs-kbhelp { font-size: ${U(10)}; }
+.hs-stick.idle { opacity: .2; }
+.hs-btn { border-width: 1px; border-color: rgba(255,255,255,.35); background: rgba(12,16,30,.32); }
+.hs-btn.a1 { border-width: ${U(2)}; border-color: var(--hc, #fff); background: color-mix(in srgb, var(--hc, #333) 30%, rgba(12,16,30,.32)); }
+.hs-btn.a4 { border: ${U(2)} solid var(--pop); background: rgba(12,16,30,.45); color: var(--pop); box-shadow: none; }
+.hs-btn.a4.ready { animation: hs-ult 1.8s ease-in-out infinite; }
+.hs-btn.a4.noen, .hs-btn.a4.cooling { border-color: rgba(255,210,31,.3); background: rgba(12,16,30,.45); color: #fff; }
+.hs-btn.down { background: rgba(255,255,255,.35); border-color: #fff; }
+.hs-touchroot:not(.labels) .hs-btn .lb { display: none; }
+.hs-touchroot:not(.labels) .hs-btn .ic .hs-svg { font-size: calc(var(--u) * var(--s) * .46px); }
+
 @keyframes hs-fade { from { opacity: 0; } }
 @keyframes hs-pulse { 50% { transform: scale(1.08); } }
 @keyframes hs-blink { 50% { opacity: .55; } }

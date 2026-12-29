@@ -151,6 +151,8 @@ export class HUD {
     // speed — hero runs in real time, so this is "felt" speed
     const kmh = h.velocity.length() * 3.6;
     const sTxt = kmh >= 1235 ? `MACH ${(kmh / 1235).toFixed(1)}` : String(Math.round(kmh));
+    const still = kmh < 40;
+    if (this.c.still !== still) { this.c.still = still; this.speedEl.classList.toggle('idle', still); }
     if (this.c.s !== sTxt) {
       this.c.s = sTxt;
       const mach = kmh >= 1235;
@@ -162,7 +164,11 @@ export class HUD {
     if (ds) {
       const b = ds.destroyedBuildings ?? 0;
       const d = ds.debrisCount ?? 0;
-      if (this.c.b !== b) { this.c.b = b; this.bEl.textContent = b; }
+      if (this.c.b !== b) {
+        if (this.c.b !== undefined) this._flash(this.destEl, 'show', 2500);
+        this.c.b = b;
+        this.bEl.textContent = b;
+      }
       if (this.c.dd !== d) { this.c.dd = d; this.dEl.textContent = d; }
     }
 
@@ -175,7 +181,11 @@ export class HUD {
       const xq = Math.round(Math.min(1, xp / need) * 200) / 200;
       if (this.c.xp !== xq) { this.c.xp = xq; this.xpFill.style.transform = `scaleX(${xq})`; }
       const xt = `${xp}/${need} XP`;
-      if (this.c.xt !== xt) { this.c.xt = xt; this.xpTxt.textContent = xt; }
+      if (this.c.xt !== xt) {
+        if (this.c.xt !== undefined) this._flash(this.xpRow, 'show', 2500);
+        this.c.xt = xt;
+        this.xpTxt.textContent = xt;
+      }
     } else if (this.c.noXp !== true) {
       this.c.noXp = true;
       this.xpRow.classList.add('hs-hidden');
@@ -211,7 +221,9 @@ export class HUD {
       this._mission = m;
       this._objT = 0;
       if (m) {
-        this.objective.classList.remove('hs-hidden');
+        clearTimeout(this._quietT);
+        this._plainKey = null;
+        this.objective.classList.remove('hs-hidden', 'quiet');
         const col = typeof m.color === 'number' ? '#' + m.color.toString(16).padStart(6, '0') : m.color || '';
         this.objective.style.setProperty('--oc', col || 'var(--pop)');
         this.objective.style.borderColor = '';
@@ -286,6 +298,13 @@ export class HUD {
       return;
     }
     o.classList.remove('hs-hidden');
+    const key = `${p.opts.title ?? ''}|${p.text}`;
+    if (this._plainKey !== key) {
+      this._plainKey = key;
+      o.classList.remove('quiet');
+      clearTimeout(this._quietT);
+      this._quietT = setTimeout(() => o.classList.add('quiet'), 5000);
+    }
     this.obj.title.textContent = p.opts.title ?? 'OBJECTIVE';
     this.obj.text.textContent = p.text;
     o.style.borderColor = p.opts.color ?? '';
@@ -312,7 +331,7 @@ export class HUD {
     t.textContent = text;
     if (opts.color) t.style.setProperty('--tc', opts.color);
     this.toasts.appendChild(t);
-    while (this.toasts.children.length > 3) this.toasts.firstChild.remove();
+    while (this.toasts.children.length > 2) this.toasts.firstChild.remove();
     const dur = opts.duration ?? (opts.big ? 2200 : 2800);
     setTimeout(() => {
       t.classList.add('out');

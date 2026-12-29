@@ -13,15 +13,15 @@ const DEAD = 0.12;
 
 // centre positions measured from the bottom-right corner, in "u" (≈ px at 390px tall)
 const LAYOUT = {
-  a1: { x: 82, y: 82, s: 86 },
-  a2: { x: 186, y: 60, s: 60 },
-  a3: { x: 172, y: 154, s: 60 },
-  a4: { x: 86, y: 190, s: 66 },
-  jump: { x: 276, y: 54, s: 62 },
-  descend: { x: 276, y: 130, s: 52 },
-  sprint: { x: 358, y: 54, s: 52 },
-  interact: { x: 156, y: 244, s: 46 },
-  fly: { x: 64, y: 274, s: 50 },
+  a1: { x: 70, y: 70, s: 80 },
+  a2: { x: 156, y: 48, s: 56 },
+  a3: { x: 140, y: 128, s: 56 },
+  a4: { x: 58, y: 160, s: 58 },
+  jump: { x: 228, y: 48, s: 56 },
+  descend: { x: 222, y: 114, s: 46 },
+  sprint: { x: 296, y: 42, s: 44 },
+  interact: { x: 120, y: 200, s: 42 },
+  fly: { x: 46, y: 232, s: 44 },
 };
 
 export class TouchControls {
@@ -297,6 +297,9 @@ export class TouchControls {
     this.btns.fly.el.classList.toggle('hs-hidden', !hero.stats.canFly);
     this.cache.flying = undefined;
     this._placeIdleStick();
+    this.root.classList.add('labels');
+    clearTimeout(this._labelT);
+    this._labelT = setTimeout(() => this.root.classList.remove('labels'), 8000);
   }
 
   // ------------------------------------------------------------ per-frame
