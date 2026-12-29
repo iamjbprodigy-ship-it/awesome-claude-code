@@ -1,69 +1,72 @@
 import * as THREE from 'three';
-import { makeNoise, resolveOneShot, resolveLoop, REACH, DELAYED, LOUD } from './synth.js';
-import { Music } from './music.js';
-import { G } from '../core/Physics.js';
+import { makeNoise, makeImpulse, resolveOneShot, resolveLoop, REACH, DELAYED } from './synth.js';
+import { Music } from './Music.js';
+import { loadSettings } from '../ui/settings.js';
 
 /**
- * Procedural WebAudio sound system (no asset files). Owned by the Game-Feel/Audio agent.
+ * Procedural WebAudio sound system (no asset files). Owned by the UI/Audio agent.
  *
  *   audio.unlock()                                   resume AudioContext (auto on first touch/click/key too)
- *   audio.play(name, { position?, volume?, pitch?, intensity?, noSuppress? })   one-shot
- *       position: THREE.Vector3 (world) — distance attenuation, 3D panning (HRTF on medium/high, equal-power on
- *                 low), air absorption, occlusion by buildings (loud sounds) and speed-of-sound delay for big sounds
+ *   audio.play(name, { position?, volume?, pitch?, intensity? })   one-shot; returns nothing useful
+ *       position: THREE.Vector3 (world) — distance attenuation, stereo pan relative to camera, air absorption
+ *                 (distant = muffled) and speed-of-sound delay for big sounds (explosions heard late!)
  *       volume:   0..2 (default 1)    pitch: playback multiplier (default 1)
  *       intensity: 0.3..3 size of the event (longer tails / more debris grains); defaults from volume
  *   audio.loop(name, { position?, volume?, pitch? }) -> { setVolume(v), setPitch(p), setPosition(v3), stop(fade?) }
- *       Pass a live Vector3 (e.g. hero.position) as position and the loop follows it automatically, with Doppler
- *       pitch shift relative to the listener and throttled occlusion.
- *   audio.update(dt)                                 listener follows camera; reverb/music/ambience adapt
+ *       Pass a live Vector3 (e.g. hero.position) as position and the loop follows it automatically.
+ *   audio.update(dt)                                 listener follows camera; ambience reacts to hero speed
  *   audio.setVolume(v) / audio.volume                master volume 0..1 (persisted by the UI settings)
- *   audio.setMusicVolume(v) / audio.musicVolume      music volume 0..1
- *   audio.duck(amount 0..1, release s)               dip music + ambience (auto under big explosions)
- *   audio.music.state                                'explore' | 'flight' | 'combat' | 'epic'
- *   audio.debug()                                    snapshot for tests: { voices, loops, reverbWet, music, nan }
+ *   audio.setMusicVolume(v) / audio.musicVolume      music level 0..1 under the master (default 0.42)
+ *   audio.music                                      adaptive score (Music.js), null until unlocked
+ *   audio.haptic(pattern, minGapMs?)                 navigator.vibrate pulse, respects the Haptics setting
+ *
+ * 3D: positioned sounds run through a PannerNode (inverse distance rolloff, HRTF on high quality) with the
+ * AudioListener following the camera; air absorption low-pass and speed-of-sound delay on top. Doppler:
+ * pitch shifts with the source/listener closing speed (loops measure their live position's velocity;
+ * one-shots may pass opts.velocity, sounds at the hero move with the hero). Every positioned voice also
+ * feeds a convolution-reverb send (generated IR) + slapback echo whose level follows how enclosed the
+ * listener is by buildings (big among towers, dry up high / in the open). Farther voices are wetter.
  *
  * Sound names: punch, smash, explosion, crumble, glass, whoosh, sonic_boom, beam (loop), freeze (loop), zap,
- *   thruster (loop), missile, repulsor, roar, land_heavy, wind (loop), ui_click, ui_select, traffic (loop),
- *   step_ground|road|grass|roof|debris|metal|water|heavy.
+ *   thruster (loop), missile, repulsor, roar, land_heavy, wind (loop), ui_click, ui_select, traffic (loop).
  *   Unknown names fall back to a soft blip (one-shot) / hum (loop) — never throws.
  *
  * Automatic sounds (callers don't need to do these):
- *   `damage` events → impact sound scaled by power/kind (skipped when opts.silent, or a positioned play() happened
- *   near it within 150 ms) · `building:collapsed` → long crumble · `hero:land` speed > 12 → land_heavy ·
- *   `hero:fly` → whoosh · `hero:footstep` → surface-aware footsteps · city ambience (wind + traffic) ·
- *   adaptive music (explore/flight → combat → epic).
+ *   `damage` events → impact sound scaled by power/kind, unless a positioned play() happened near it within 120 ms
+ *   `building:collapsed` → long crumble rumble · `hero:land` with speed > 12 → land_heavy · `hero:fly` → whoosh
+ *   city ambience (wind + distant traffic), wind rises with hero speed/altitude.
+ *   haptics: hard landings, heavy hero hits, nearby building collapses (hero damage pulses live in the HUD).
  */
 const MAX_VOICES = 24;
-const SPEED_OF_SOUND = 343;
+const SOUND_SPEED = 343;
+const DOPPLER = 1.3; // exaggeration (arcade feel)
+const ROLLOFF = 1.5;
 const _v = new THREE.Vector3();
-const _d = new THREE.Vector3();
+const _n = new THREE.Vector3();
 const _fwd = new THREE.Vector3();
 const _up = new THREE.Vector3();
-const _right = new THREE.Vector3();
+const finite = (x, d = 0) => (Number.isFinite(x) ? x : d);
 
 export class AudioSystem {
   constructor(game) {
     this.game = game;
     this.ctx = null;
     this.volume = 0.8;
-    this.musicVolume = 0.6;
-    this.voices = []; // { gain, output, end, prio }
+    this.voices = []; // { gain, end, prio }
     this.loops = new Set();
     this.recent = []; // recent positioned plays {pos, t}
     this.autoBudget = 0;
     this._lastAuto = 0;
-    this._rayBudget = 0;
-    this._envT = 0;
-    this._musicT = 0;
-    this._wantState = 'explore';
-    this._stateSince = 0;
-    this._lastUlt = -1e9;
-    this._lastHurt = -1e9;
-    this._lastAction = -1e9;
-    this._lisPos = new THREE.Vector3();
-    this._lisVel = new THREE.Vector3();
-    this._occluded = 0;
-    this.reverbWet = 0.12;
+    this._lastUnlockTry = 0;
+    this.musicVolume = 0.42;
+    this.music = null;
+    this.enclosure = 0; // 0 open sky .. 1 deep street canyon
+    this.listenerPos = new THREE.Vector3();
+    this.listenerVel = new THREE.Vector3();
+    this._lpPrev = new THREE.Vector3();
+    this._lpInit = false;
+    this._encT = 0;
+    this._hapticLast = 0;
 
     const gesture = () => this.unlock();
     for (const ev of ['touchstart', 'pointerdown', 'keydown', 'mousedown']) addEventListener(ev, gesture, { capture: true, passive: true });
@@ -76,27 +79,26 @@ export class AudioSystem {
 
     const ev = game.events;
     ev.on('damage', (d) => this._onDamage(d));
-    ev.on('building:collapsed', ({ building } = {}) => {
-      const p = buildingPos(building);
+    ev.on('building:collapsed', ({ building, position } = {}) => {
+      const p = buildingPos(building) ?? (position?.isVector3 ? position : null);
       this.play('crumble', { position: p, volume: 1.4, intensity: 2.5 });
       this.play('smash', { position: p, volume: 1.0, intensity: 2, pitch: 0.7 });
-      this.duck(0.45, 2);
+      const cam = game.camera?.position;
+      const d = p && cam ? p.distanceTo(cam) : 0;
+      if (d < 260) this.haptic(d < 90 ? [45, 35, 90, 40, 50] : [30, 40, 50], 400);
     });
     ev.on('hero:land', ({ speed } = {}) => {
+      if (speed > 14) this.haptic(Math.round(Math.min(12 + speed * 0.9, 70)), 150);
       if (speed > 12) {
         const k = Math.min(speed / 30, 2.5);
-        this.play('land_heavy', { position: game.hero?.position, volume: Math.min(0.4 + k * 0.4, 1.5), intensity: k, pitch: 1 / Math.sqrt(game.hero?.scale ?? 1), noSuppress: true });
+        this.play('land_heavy', { position: game.hero?.position, volume: Math.min(0.4 + k * 0.4, 1.5), intensity: k, pitch: 1 / Math.sqrt(game.hero?.scale ?? 1) });
       }
     });
+    ev.on('damage', (d) => {
+      // a meaty pulse when the hero lands a heavy blow
+      if (d && d.fromHero && d.power >= 2500 && !d.silent) this.haptic(Math.round(Math.min(8 + Math.log10(d.power) * 5, 32)), 90);
+    });
     ev.on('hero:fly', ({ flying } = {}) => this.play('whoosh', { position: game.hero?.position, volume: flying ? 0.7 : 0.4, pitch: flying ? 0.8 : 0.6 }));
-    ev.on('hero:footstep', (e) => this._onFootstep(e));
-    ev.on('hero:ultimate', () => {
-      this._lastUlt = this.game.time;
-      this._evalMusic(true);
-    });
-    ev.on('hero:damaged', () => {
-      this._lastHurt = this.game.time;
-    });
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -125,8 +127,6 @@ export class AudioSystem {
 
   _build() {
     const ctx = this.ctx;
-    const low = this.game.quality === 'low';
-    this.hrtf = !low;
     this.noise = makeNoise(ctx);
     this.master = ctx.createGain();
     this.master.gain.value = this.volume;
@@ -136,7 +136,7 @@ export class AudioSystem {
     comp.ratio.value = 10;
     comp.attack.value = 0.003;
     comp.release.value = 0.25;
-    // brick-wall after the compressor so 20 simultaneous explosions never clip
+    // gentle brick-wall after the compressor so 20 simultaneous explosions never clip
     const limiter = ctx.createDynamicsCompressor();
     limiter.threshold.value = -3;
     limiter.knee.value = 0;
@@ -144,55 +144,81 @@ export class AudioSystem {
     limiter.attack.value = 0.001;
     limiter.release.value = 0.1;
     this.master.connect(comp).connect(limiter).connect(ctx.destination);
-    this.comp = comp;
-    this.limiter = limiter;
-
-    // sfx: dry + convolution reverb send
     this.sfx = ctx.createGain();
     this.sfx.connect(this.master);
-    this.convolver = ctx.createConvolver();
-    this.convolver.buffer = makeImpulse(ctx, low ? 1.3 : 2.6, 2);
-    this.reverbSend = ctx.createGain();
-    this.reverbSend.gain.value = this.reverbWet;
-    const verbHP = ctx.createBiquadFilter();
-    verbHP.type = 'highpass';
-    verbHP.frequency.value = 180; // keep sub rumble dry so the tail doesn't mud up
-    this.sfx.connect(verbHP).connect(this.reverbSend).connect(this.convolver).connect(this.master);
-
-    // ducked buses: ambience + music
-    this.duckGain = ctx.createGain();
-    this.duckGain.connect(this.master);
     this.amb = ctx.createGain();
     this.amb.gain.value = 0.5;
-    this.amb.connect(this.duckGain);
-    this.musicGain = ctx.createGain();
-    this.musicGain.gain.value = this.musicVolume;
-    this.musicGain.connect(this.duckGain);
-    this.music = new Music(ctx, this.musicGain, this.noise, this.game.quality);
-  }
+    this.amb.connect(this.master);
 
-  setVolume(v) {
-    this.volume = Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.8));
-    if (this.master) this.master.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.05);
+    const q = this.game.quality ?? 'high';
+    this.panningModel = q === 'high' ? 'HRTF' : 'equalpower';
+    // ---- reverb send bus: high-pass -> convolver (generated IR) -> wet gain; plus a building slapback echo
+    try {
+      this.reverbIn = ctx.createGain();
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 220;
+      this.reverbIn.connect(hp);
+      if (ctx.createConvolver) {
+        const conv = ctx.createConvolver();
+        conv.buffer = makeImpulse(ctx, q === 'low' ? 1.1 : q === 'medium' ? 1.8 : 2.6, 3.2, q === 'low' ? 3 : 7);
+        this.reverbWet = ctx.createGain();
+        this.reverbWet.gain.value = 0.25;
+        hp.connect(conv).connect(this.reverbWet).connect(this.master);
+      }
+      if (ctx.createDelay) {
+        this.echo = ctx.createDelay(1);
+        this.echo.delayTime.value = 0.18;
+        this.echoFb = ctx.createGain();
+        this.echoFb.gain.value = 0.22;
+        const elp = ctx.createBiquadFilter();
+        elp.type = 'lowpass';
+        elp.frequency.value = 2500;
+        this.echoOut = ctx.createGain();
+        this.echoOut.gain.value = 0;
+        hp.connect(this.echo).connect(elp).connect(this.echoOut).connect(this.master);
+        elp.connect(this.echoFb).connect(this.echo);
+      }
+    } catch {
+      this.reverbIn = null;
+    }
+    // ---- listener defaults
+    const L = ctx.listener;
+    if (L && !L.positionX && L.setPosition) L.setPosition(0, 0, 0);
+    // ---- adaptive music
+    try {
+      this.music = new Music(this, this.master);
+      this.music.setVolume(this.musicVolume);
+    } catch (e) {
+      this.music = null;
+      if (import.meta.env?.DEV) console.warn('music init failed', e);
+    }
   }
 
   setMusicVolume(v) {
-    this.musicVolume = Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0.6));
-    if (this.musicGain) this.musicGain.gain.setTargetAtTime(this.musicVolume * (this.game.paused ? 0.5 : 1), this.ctx.currentTime, 0.1);
+    this.musicVolume = Math.max(0, Math.min(1, v));
+    this.music?.setVolume(this.musicVolume);
   }
 
-  /** Dip music + ambience by `amount` (0..1) and recover over `release` seconds. */
-  duck(amount = 0.5, release = 1.2) {
-    if (!this.ctx || !this.duckGain) return;
-    const g = this.duckGain.gain;
-    const t = this.ctx.currentTime;
-    const target = Math.max(0.05, 1 - Math.min(1, amount));
-    if (t < (this._duckUntil ?? 0) && target >= (this._duckLevel ?? 1)) return; // already deeper
-    this._duckLevel = target;
-    this._duckUntil = t + 0.15;
-    g.cancelScheduledValues(t);
-    g.setTargetAtTime(target, t, 0.02);
-    g.setTargetAtTime(1, t + 0.15, Math.max(0.05, release / 3));
+  /** navigator.vibrate pulse (throttled). Respects the UI Haptics setting; silent where unsupported. */
+  haptic(pattern, minGapMs = 80) {
+    try {
+      const now = performance.now();
+      if (now - this._hapticLast < minGapMs) return;
+      const ui = this.game.ui;
+      const enabled = ui?.settings ? ui.settings.haptics !== false : (this._hapticSetting ??= loadSettings().haptics !== false);
+      if (!enabled || typeof navigator === 'undefined' || !navigator.vibrate) return;
+      if (this.game.paused) return;
+      this._hapticLast = now;
+      navigator.vibrate(pattern);
+    } catch {
+      /* not allowed (no user activation yet) */
+    }
+  }
+
+  setVolume(v) {
+    this.volume = Math.max(0, Math.min(1, v));
+    if (this.master) this.master.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.05);
   }
 
   get ready() {
@@ -200,58 +226,77 @@ export class AudioSystem {
   }
 
   // ------------------------------------------------------------ spatial
-  /** -> { gain, cutoff, delay, d, occ, flat } for a world position (no position = 2D/UI). */
-  _spatial(name, position, wantOcc = false) {
-    if (!position || REACH[name] === Infinity) return { gain: 1, cutoff: 20000, delay: 0, d: 0, occ: 0, flat: true };
+  /** -> { gain, pan, cutoff, delay, d, ref, flat } for a world position (flat = 2D/UI, no position). */
+  _spatial(name, position) {
+    if (!position || REACH[name] === Infinity) return { gain: 1, pan: 0, cutoff: 20000, delay: 0, d: 0, ref: 1, flat: true };
     const cam = this.game.camera;
-    if (!cam) return { gain: 1, cutoff: 20000, delay: 0, d: 0, occ: 0, flat: true };
+    if (!cam) return { gain: 1, pan: 0, cutoff: 20000, delay: 0, d: 0, ref: 1, flat: true };
     const reach = REACH[name] ?? 150;
-    const d = cam.position.distanceTo(position);
+    const lp = cam.position;
+    const d = finite(Math.hypot(position.x - lp.x, position.y - lp.y, position.z - lp.z));
     const ref = reach * 0.08 + 4;
-    let gain = 1 / (1 + Math.pow(Math.max(0, d - 2) / ref, 1.4));
-    let cutoff = Math.max(500, 18000 * Math.exp(-d / (reach * 0.6)));
-    const delay = DELAYED.has(name) && d > 40 ? Math.min(d / SPEED_OF_SOUND, 2.5) : 0;
-    let occ = 0;
-    if (wantOcc && d > 8 && gain > 0.02) {
-      occ = this._occlusion(cam.position, position, d);
-      if (occ) {
-        gain *= 1 - 0.55 * occ;
-        cutoff = Math.min(cutoff, 900 + 4000 * (1 - occ));
+    // same inverse-distance law the PannerNode applies (kept here for culling / voice priority / fallback)
+    const gain = ref / (ref + ROLLOFF * (Math.max(d, ref) - ref));
+    _v.set(position.x, position.y, position.z).applyMatrix4(cam.matrixWorldInverse);
+    const lateral = Math.hypot(_v.x, _v.z) || 1;
+    const pan = finite(Math.max(-1, Math.min(1, _v.x / lateral)) * 0.75 * Math.min(1, d / 4));
+    const cutoff = Math.max(500, 18000 * Math.exp(-d / (reach * 0.6)));
+    const delay = DELAYED.has(name) && d > 40 ? Math.min(d / SOUND_SPEED, 2.5) : 0;
+    return { gain, pan, cutoff, delay, d, ref, reach, flat: false };
+  }
+
+  /** Doppler pitch factor for a source at `pos` moving at `vel` (null = static) vs the moving listener. */
+  _doppler(pos, vel) {
+    const L = this.listenerPos;
+    _n.set(pos.x - L.x, pos.y - L.y, pos.z - L.z);
+    const d = _n.length();
+    if (d < 1.5) return 1;
+    _n.divideScalar(d);
+    const vl = this.listenerVel.dot(_n); // listener moving toward source -> +
+    const vs = vel ? vel.x * _n.x + vel.y * _n.y + vel.z * _n.z : 0; // source moving away -> +
+    const f = (SOUND_SPEED + 0.8 * vl) / Math.max(60, SOUND_SPEED + DOPPLER * vs);
+    return Math.max(0.65, Math.min(1.5, finite(f, 1)));
+  }
+
+  _setPannerPos(p, v, t, tc) {
+    if (p.positionX) {
+      if (tc) {
+        p.positionX.setTargetAtTime(finite(v.x), t, tc);
+        p.positionY.setTargetAtTime(finite(v.y), t, tc);
+        p.positionZ.setTargetAtTime(finite(v.z), t, tc);
+      } else {
+        p.positionX.value = finite(v.x);
+        p.positionY.value = finite(v.y);
+        p.positionZ.value = finite(v.z);
       }
-    }
-    return { gain, cutoff, delay, d, occ, flat: false };
+    } else p.setPosition?.(finite(v.x), finite(v.y), finite(v.z));
   }
 
-  /** Single throttled raycast listener -> source through static geometry. 0 = clear, 1 = blocked. */
-  _occlusion(from, to, d) {
-    if (this._rayBudget <= 0) return 0;
-    this._rayBudget--;
-    try {
-      _d.copy(to).sub(from).divideScalar(d);
-      const hit = this.game.physics?.raycast(from, _d, d - 2, G.STATIC);
-      if (!hit || hit.userData?.type === 'ground') return 0; // terrain lips / bridges don't count
-      this._occluded++;
-      return 1;
-    } catch {
-      return 0;
-    }
+  _makePanner(sp, position) {
+    const ctx = this.ctx;
+    if (!position || sp.flat || !ctx.createPanner) return null;
+    const p = ctx.createPanner();
+    p.panningModel = this.panningModel ?? 'equalpower';
+    p.distanceModel = 'inverse';
+    p.refDistance = sp.ref;
+    p.rolloffFactor = ROLLOFF;
+    p.maxDistance = 10000;
+    this._setPannerPos(p, position, 0, 0);
+    return p;
   }
 
-  _makePanner(position, d) {
-    const pn = this.ctx.createPanner();
-    pn.panningModel = this.hrtf && d < 120 ? 'HRTF' : 'equalpower';
-    pn.distanceModel = 'linear'; // our own attenuation curve is applied in the gain; the panner only places it
-    pn.refDistance = 1;
-    pn.maxDistance = 100000;
-    pn.rolloffFactor = 0;
-    setPannerPos(pn, position);
-    return pn;
+  /** Reverb send level: farther = wetter (distance cue); scaled so distant sounds keep some tail. */
+  _sendLevel(sp) {
+    if (sp.flat || !this.reverbIn) return 0;
+    const far = Math.min(1, sp.d / ((sp.reach ?? 150) * 0.5));
+    return (0.12 + 0.5 * far) * Math.sqrt(sp.gain);
   }
 
   _makeOut(sp, vol, position) {
     const ctx = this.ctx;
     const g = ctx.createGain();
-    g.gain.value = vol * sp.gain;
+    const panner = this._makePanner(sp, position);
+    g.gain.value = vol * (panner ? 1 : sp.gain);
     let node = g;
     if (sp.cutoff < 17000) {
       const lp = ctx.createBiquadFilter();
@@ -260,24 +305,35 @@ export class AudioSystem {
       node.connect(lp);
       node = lp;
     }
-    if (!sp.flat && position && sp.d > 0.5) {
-      const pn = this._makePanner(position, sp.d);
+    let send = null;
+    const sl = this._sendLevel(sp);
+    if (sl > 0.005) {
+      send = ctx.createGain();
+      send.gain.value = sl;
+      node.connect(send).connect(this.reverbIn);
+    }
+    if (panner) {
+      node.connect(panner);
+      node = panner;
+    } else if (sp.pan && ctx.createStereoPanner) {
+      const pn = ctx.createStereoPanner();
+      pn.pan.value = sp.pan;
       node.connect(pn);
       node = pn;
     }
-    return { input: g, output: node };
+    return { input: g, output: node, send };
   }
 
   // ------------------------------------------------------------ one-shots
+  /** opts.velocity (Vector3, m/s) optional: source velocity for Doppler. */
   play(name, opts = {}) {
     try {
-      const pos = opts.position && Number.isFinite(opts.position.x) ? opts.position : null;
-      if (pos && !opts.noSuppress) this.recent.push({ pos: pos.clone ? pos.clone() : pos, t: performance.now() });
+      if (opts.position) this.recent.push({ pos: opts.position.clone ? opts.position.clone() : opts.position, t: performance.now() });
       if (!this.ready) return;
-      const vol = Number.isFinite(opts.volume) ? opts.volume : 1;
-      const sp = this._spatial(name, pos, LOUD.has(name) || vol >= 1.2);
+      const vol = opts.volume ?? 1;
+      const sp = this._spatial(name, opts.position);
       const loud = vol * sp.gain;
-      if (!(loud >= 0.01)) return;
+      if (loud < 0.01) return;
       const now = this.ctx.currentTime;
       this._prune(now);
       if (this.voices.length >= MAX_VOICES) {
@@ -288,20 +344,38 @@ export class AudioSystem {
         const v = this.voices.splice(qi, 1)[0];
         v.gain.gain.cancelScheduledValues(now);
         v.gain.gain.setTargetAtTime(0, now, 0.015);
-        setTimeout(() => { try { v.output.disconnect(); } catch { /* */ } }, 200);
+        setTimeout(() => {
+          try {
+            v.output.disconnect();
+            v.send?.disconnect();
+          } catch { /* */ }
+        }, 200);
       }
-      const { input, output } = this._makeOut(sp, vol, pos);
+      const { input, output, send } = this._makeOut(sp, vol, opts.position);
       output.connect(this.sfx);
       const t0 = now + sp.delay + 0.005;
-      const pitch = (Number.isFinite(opts.pitch) ? opts.pitch : 1) * (1 + (Math.random() - 0.5) * 0.06); // avoids machine-gun effect
-      const intensity = Number.isFinite(opts.intensity) ? opts.intensity : Math.max(0.4, Math.min(vol, 2.5));
+      let pitch = (opts.pitch ?? 1) * (1 + (Math.random() - 0.5) * 0.06); // tiny variation, avoids machine-gun effect
+      if (!sp.flat) {
+        let vel = opts.velocity ?? null;
+        const hero = this.game.hero;
+        if (!vel && hero) {
+          const p = opts.position;
+          const r = 4 * (hero.scale ?? 1);
+          const dx = p.x - hero.position.x, dy = p.y - hero.position.y, dz = p.z - hero.position.z;
+          if (dx * dx + dy * dy + dz * dz < r * r) vel = hero.velocity; // emitted by the hero: moves with it
+        }
+        pitch *= this._doppler(opts.position, vel);
+      }
+      const intensity = opts.intensity ?? Math.max(0.4, Math.min(vol, 2.5));
       const dur = resolveOneShot(name)(this.ctx, input, t0, pitch, intensity, this.noise) ?? 1;
       const end = t0 + dur;
-      this.voices.push({ gain: input, output, end, prio: loud });
-      setTimeout(() => { try { output.disconnect(); } catch { /* */ } }, (end - now) * 1000 + 300);
-      // dynamic mix: big booms duck the music/ambience
-      if ((name === 'explosion' || name === 'sonic_boom' || name === 'crumble') && loud > 0.35) this.duck(Math.min(0.7, loud * 0.6), 1.2 + intensity * 0.4);
-      else if (name === 'land_heavy' && loud > 0.6) this.duck(0.35, 0.8);
+      this.voices.push({ gain: input, output, send, end, prio: loud });
+      setTimeout(() => {
+        try {
+          output.disconnect();
+          send?.disconnect();
+        } catch { /* */ }
+      }, (end - now) * 1000 + 300 + (send ? 2600 : 0));
     } catch (e) {
       // never break gameplay because of audio
       if (import.meta.env?.DEV) console.warn('audio.play', name, e);
@@ -316,9 +390,13 @@ export class AudioSystem {
   loop(name, opts = {}) {
     const handle = {
       name, volume: opts.volume ?? 1, pitch: opts.pitch ?? 1, position: opts.position ?? null, alive: true, inner: null, out: null,
-      bus: opts.bus ?? null, doppler: 1, occ: 0, _occT: 0, _lastPos: null, _vel: new THREE.Vector3(),
-      setVolume: (v) => { if (Number.isFinite(v)) handle.volume = v; },
-      setPitch: (p) => { if (Number.isFinite(p)) { handle.pitch = p; handle.inner?.setPitch(p * handle.doppler); } },
+      doppler: 1, _applied: 1, _prev: null, _vel: null,
+      setVolume: (v) => { handle.volume = v; },
+      setPitch: (p) => {
+        handle.pitch = p;
+        handle._applied = handle.doppler;
+        try { handle.inner?.setPitch(p * handle.doppler); } catch { /* */ }
+      },
       setPosition: (p) => { handle.position = p; },
       stop: (fade = 0.15) => {
         if (!handle.alive) return;
@@ -326,10 +404,14 @@ export class AudioSystem {
         this.loops.delete(handle);
         if (handle.inner && this.ctx) {
           const t = this.ctx.currentTime;
-          handle.out.input.gain.cancelScheduledValues(t);
           handle.out.input.gain.setTargetAtTime(0, t, fade / 3);
           try { handle.inner.stop(t + fade + 0.1); } catch { /* */ }
-          setTimeout(() => { try { handle.out.output.disconnect(); } catch { /* */ } }, (fade + 0.3) * 1000);
+          setTimeout(() => {
+            try {
+              handle.out.output.disconnect();
+              handle.out.send?.disconnect();
+            } catch { /* */ }
+          }, (fade + 0.3) * 1000);
         }
       },
     };
@@ -342,8 +424,8 @@ export class AudioSystem {
     return handle;
   }
 
-  _startLoop(h) {
-    if (!this.ctx || h.inner || !h.alive) return;
+  _startLoop(h, bus) {
+    if (!this.ctx || h.inner) return;
     const ctx = this.ctx;
     const g = ctx.createGain();
     g.gain.value = 0;
@@ -351,107 +433,78 @@ export class AudioSystem {
     lp.type = 'lowpass';
     lp.frequency.value = 20000;
     g.connect(lp);
-    let out = lp;
-    let pn = null;
-    if (h.position && Number.isFinite(h.position.x)) {
-      const d = this.game.camera ? this.game.camera.position.distanceTo(h.position) : 10;
-      pn = this._makePanner(h.position, d);
-      lp.connect(pn);
-      out = pn;
+    const sp = this._spatial(h.name, h.position);
+    const panner = this._makePanner(sp, h.position);
+    let send = null;
+    if (!sp.flat && this.reverbIn) {
+      send = ctx.createGain();
+      send.gain.value = 0;
+      lp.connect(send).connect(this.reverbIn);
     }
-    out.connect(h.bus ?? this.sfx);
-    h.out = { input: g, output: out, lp, pn };
+    const pn = panner ?? (ctx.createStereoPanner ? ctx.createStereoPanner() : ctx.createGain());
+    lp.connect(pn).connect(bus ?? h.bus ?? this.sfx);
+    h.out = { input: g, output: pn, lp, pn, panner, send };
     h.inner = resolveLoop(h.name)(ctx, g, this.noise);
     if (h.pitch !== 1) h.inner.setPitch(h.pitch);
-    this._applyLoop(h, 0.03, 0);
+    this._applyLoop(h, 0, 0.03);
   }
 
-  _applyLoop(h, tc = 0.06, dt = 1 / 60) {
+  _applyLoop(h, dt = 0, tc = 0.06) {
+    const sp = this._spatial(h.name, h.position);
     const t = this.ctx.currentTime;
-    const p = h.position && Number.isFinite(h.position.x) ? h.position : null;
-    // occlusion is re-tested at most every ~0.3 s per loop
-    let wantOcc = false;
-    if (p && LOUD_LOOPS.has(h.name)) {
-      h._occT -= dt;
-      if (h._occT <= 0) {
-        h._occT = 0.25 + Math.random() * 0.1;
-        wantOcc = true;
+    const o = h.out;
+    const panned = o.panner && !sp.flat;
+    o.input.gain.setTargetAtTime(h.volume * (panned ? 1 : sp.gain), t, tc);
+    o.lp.frequency.setTargetAtTime(sp.cutoff, t, tc);
+    if (panned) this._setPannerPos(o.panner, h.position, t, 0.03);
+    else if (o.pn.pan) o.pn.pan.setTargetAtTime(sp.pan, t, tc);
+    if (o.send) o.send.gain.setTargetAtTime(this._sendLevel(sp), t, 0.2);
+    // Doppler from the live position's measured velocity
+    const p = h.position;
+    if (p && !sp.flat && dt > 0) {
+      if (!h._prev) {
+        h._prev = new THREE.Vector3(p.x, p.y, p.z);
+        h._vel = new THREE.Vector3();
+      } else {
+        _v.set(p.x - h._prev.x, p.y - h._prev.y, p.z - h._prev.z).divideScalar(dt);
+        if (_v.lengthSq() < 400 * 400) h._vel.lerp(_v, 1 - Math.exp(-dt * 10));
+        h._prev.set(p.x, p.y, p.z);
       }
-    }
-    const sp = this._spatial(h.name, p, wantOcc);
-    if (wantOcc) h.occ = sp.occ ?? 0;
-    else if (h.occ) {
-      sp.gain *= 1 - 0.55 * h.occ;
-      sp.cutoff = Math.min(sp.cutoff, 900 + 4000 * (1 - h.occ));
-    }
-    const vol = h.volume * sp.gain;
-    h.out.input.gain.setTargetAtTime(Number.isFinite(vol) ? vol : 0, t, tc);
-    h.out.lp.frequency.setTargetAtTime(sp.cutoff, t, tc);
-    if (h.out.pn && p) setPannerPos(h.out.pn, p);
-    // Doppler: f' = f (c - v_listener·n) / (c - v_source·n), n = unit vector source -> listener
-    if (p && dt > 0) {
-      if (!h._lastPos) h._lastPos = p.clone();
-      _v.copy(p).sub(h._lastPos).divideScalar(dt);
-      if (_v.lengthSq() > 1e6) _v.set(0, 0, 0); // teleport
-      h._vel.lerp(_v, 1 - Math.exp(-dt * 10));
-      h._lastPos.copy(p);
-      let f = 1;
-      if (sp.d > 3) {
-        _d.copy(this._lisPos).sub(p).divideScalar(sp.d);
-        const vs = h._vel.dot(_d);
-        const vl = this._lisVel.dot(_d);
-        f = Math.min(1.8, Math.max(0.55, (SPEED_OF_SOUND - vl) / Math.max(SPEED_OF_SOUND - vs, 60)));
-      }
-      if (Number.isFinite(f) && Math.abs(f - h.doppler) > 0.004) {
-        h.doppler += (f - h.doppler) * Math.min(1, dt * 12);
+      const f = this._doppler(p, h._vel);
+      h.doppler += (f - h.doppler) * (1 - Math.exp(-dt * 8));
+      if (Math.abs(h.doppler - h._applied) > 0.004 && h.inner) {
+        h._applied = h.doppler;
         h.inner.setPitch(h.pitch * h.doppler);
       }
     }
   }
 
-  // ------------------------------------------------------------ ambience + music
+  // ------------------------------------------------------------ ambience
   _startAmbience() {
     if (this._amb || !this.ctx) return;
-    this._amb = { wind: this.loop('wind', { volume: 0.12, bus: this.amb }), traffic: this.loop('traffic', { volume: 0.35, bus: this.amb }) };
-    for (const h of Object.values(this._amb)) this.loops.delete(h); // managed separately
-    try {
-      this.music.start();
-    } catch {
-      /* */
-    }
-  }
-
-  _onFootstep(e) {
-    if (!e?.position || !this.ready) return;
-    const w = Math.max(0.5, Math.min(e.weight ?? 1, 20));
-    const sp = e.speed ?? 3;
-    const surface = e.surface ?? 'ground';
-    const base = Math.min(1, sp / 10);
-    const pos = e.position;
-    const hero = e.hero;
-    if (w >= 4) {
-      // giant: heavy footfalls. A power with its own stride sounds (Titan's sprint stomps use `stepDist`) keeps
-      // those while running; we then only add the surface layer.
-      const ownSteps = typeof hero?.powerSet?.stepDist === 'number' && sp > 3;
-      if (!ownSteps) this.play('step_heavy', { position: pos, volume: 0.35 + base * 0.35, intensity: Math.min(4, w / 4), noSuppress: true });
-      if (surface === 'water' || surface === 'debris') this.play('step_' + surface, { position: pos, volume: 0.6, intensity: 2.5, pitch: 0.6, noSuppress: true });
-      return;
-    }
-    const vol = (0.18 + base * 0.32) * (sp > 40 ? 0.6 : 1); // a speedster's patter is lighter per step
-    const pitch = (1 / Math.pow(w, 0.25)) * (e.foot ? 1.04 : 0.97);
-    this.play('step_' + surface, { position: pos, volume: vol, intensity: w, pitch, noSuppress: true });
+    const mk = (name, volume) => {
+      const h = this.loop(name, { volume });
+      this.loops.delete(h); // managed separately
+      h.bus = this.amb;
+      if (h.out) {
+        // was created on sfx bus; rebuild onto ambience bus
+        h.out.output.disconnect();
+        h.out.output.connect(this.amb);
+      }
+      return h;
+    };
+    this._amb = { wind: mk('wind', 0.12), traffic: mk('traffic', 0.35) };
   }
 
   _onDamage(d) {
     if (!d || !d.center || d.silent) return;
     const nowMs = performance.now();
-    const p = d.power ?? 100;
-    if (d.fromHero && p >= 300) this._lastAction = this.game.time;
     // skip if the power already played a positioned sound here
     this.recent = this.recent.filter((r) => nowMs - r.t < 150);
     const near = (d.radius ?? 2) + 6;
     for (const r of this.recent) if (r.pos.distanceTo?.(d.center) < near) return;
     // throttle: beams call damage every frame
+    const p = d.power ?? 100;
     this.autoBudget = Math.min(10, this.autoBudget + (nowMs - this._lastAuto) / 80);
     this._lastAuto = nowMs;
     const cost = p < 400 ? 3 : 1;
@@ -460,222 +513,132 @@ export class AudioSystem {
     const kind = d.kind ?? 'blunt';
     const k = Math.min(3, Math.max(0.4, Math.log10(Math.max(p, 10)) - 1.5));
     const vol = Math.min(1.6, 0.35 + k * 0.4);
-    const o = { position: d.center, volume: vol, intensity: k, noSuppress: true };
-    if (kind === 'electric') this.play('zap', o);
-    else if (kind === 'ice') this.play('glass', { ...o, volume: vol * 0.7, pitch: 1.2 });
-    else if (kind === 'explosive' || (kind === 'fire' && p > 2000) || p >= 8000) this.play('explosion', { ...o, pitch: p > 30000 ? 0.7 : 1 });
-    else if (p >= 1200) this.play('smash', o);
-    else if (kind === 'fire' || kind === 'energy') this.play('repulsor', { ...o, volume: vol * 0.5, pitch: 0.6 });
-    else this.play('punch', o);
+    const pos = d.center;
+    if (kind === 'electric') this.play('zap', { position: pos, volume: vol, intensity: k });
+    else if (kind === 'ice') this.play('glass', { position: pos, volume: vol * 0.7, intensity: k, pitch: 1.2 });
+    else if (kind === 'explosive' || (kind === 'fire' && p > 2000) || p >= 8000) this.play('explosion', { position: pos, volume: vol, intensity: k, pitch: p > 30000 ? 0.7 : 1 });
+    else if (p >= 1200) this.play('smash', { position: pos, volume: vol, intensity: k });
+    else if (kind === 'fire' || kind === 'energy') this.play('repulsor', { position: pos, volume: vol * 0.5, pitch: 0.6 });
+    else this.play('punch', { position: pos, volume: vol, intensity: k });
+    this.recent.pop(); // don't let our own auto play suppress the next event
   }
 
-  // ------------------------------------------------------------ adaptive music state
-  _evalMusic(force = false) {
-    if (!this.music) return;
-    const g = this.game;
-    const hero = g.hero;
-    const now = g.time;
-    let want = 'explore';
-    let boss = false;
-    let enemies = 0;
-    if (hero) {
-      try {
-        const list = g.npcs?.findTargets?.(hero.position, 120) ?? [];
-        for (const t of list) {
-          const dd = t.position ? t.position.distanceTo(hero.position) : 999;
-          if (t.kind === 'boss' && dd < 120) boss = true;
-          if (dd < 55) enemies++;
-        }
-      } catch {
-        /* npc system optional */
-      }
-      const speed = hero.velocity.length();
-      if (now - this._lastUlt < 12 || boss) want = 'epic';
-      else if (enemies > 0 || now - this._lastHurt < 6 || now - this._lastAction < 3) want = 'combat';
-      else if (hero.flying || speed > 35) want = 'flight';
-    }
-    // hysteresis: go up immediately, come down only after the calmer state held for a while
-    const rank = { explore: 0, flight: 1, combat: 2, epic: 3 };
-    if (want !== this._wantState) {
-      this._wantState = want;
-      this._stateSince = now;
-    }
-    const cur = this.music.pending ?? this.music.state;
-    const hold = rank[want] > rank[cur] || force ? 0 : rank[cur] >= 2 ? 4 : 1.5;
-    if (want !== cur && now - this._stateSince >= hold) this.music.setState(want);
-    this.enemiesNear = enemies;
-  }
-
-  /** Reverb wetness from the surroundings: raycast left/right/forward/up from the listener. */
-  _evalEnvironment() {
-    const cam = this.game.camera;
-    const phys = this.game.physics;
-    if (!cam || !phys) return;
-    cam.getWorldDirection(_fwd);
-    _right.set(-_fwd.z, 0, _fwd.x);
-    if (_right.lengthSq() < 1e-6) _right.set(1, 0, 0);
-    _right.normalize();
-    const R = 70;
-    let encl = 0;
-    try {
-      for (const sgn of [1, -1]) {
-        _d.copy(_right).multiplyScalar(sgn);
-        const h = phys.raycast(cam.position, _d, R, G.STATIC);
-        if (h && h.userData?.type !== 'ground') encl += 0.5 * (1 - h.distance / R) + 0.2;
-      }
-      _d.set(_fwd.x, 0, _fwd.z);
-      if (_d.lengthSq() > 1e-4) {
-        _d.normalize();
-        const h = phys.raycast(cam.position, _d, R, G.STATIC);
-        if (h && h.userData?.type !== 'ground') encl += 0.25 * (1 - h.distance / R);
-      }
-      _d.set(0, 1, 0);
-      if (phys.raycast(cam.position, _d, 60, G.STATIC)) encl += 0.25; // under a bridge / overhang
-    } catch {
-      /* */
-    }
-    const open = Math.min(1, Math.max(0, cam.position.y) / 150);
-    const wet = Math.min(0.7, 0.05 + 0.5 * Math.min(encl, 1.2)) * (1 - 0.6 * open);
-    this.reverbWet = wet;
-    this.reverbSend.gain.setTargetAtTime(wet, this.ctx.currentTime, 0.6);
-  }
-
+  // ------------------------------------------------------------ listener / environment
   _updateListener(dt) {
     const cam = this.game.camera;
-    const L = this.ctx.listener;
-    if (!cam || !L) return;
+    if (!cam) return;
     const p = cam.position;
-    if (dt > 0) {
-      _v.copy(p).sub(this._lisPos).divideScalar(dt);
-      if (_v.lengthSq() > 1e6) _v.set(0, 0, 0);
-      this._lisVel.lerp(_v, 1 - Math.exp(-dt * 10));
-    }
-    this._lisPos.copy(p);
-    cam.getWorldDirection(_fwd);
-    _up.set(0, 1, 0).applyQuaternion(cam.quaternion);
-    if (L.positionX) {
-      const t = this.ctx.currentTime;
-      const set = (param, v) => param.setTargetAtTime(v, t, 0.015);
-      set(L.positionX, p.x);
-      set(L.positionY, p.y);
-      set(L.positionZ, p.z);
-      set(L.forwardX, _fwd.x);
-      set(L.forwardY, _fwd.y);
-      set(L.forwardZ, _fwd.z);
-      set(L.upX, _up.x);
-      set(L.upY, _up.y);
-      set(L.upZ, _up.z);
+    if (!this._lpInit || !(dt > 0)) {
+      this._lpPrev.copy(p);
+      this.listenerVel.set(0, 0, 0);
+      this._lpInit = true;
     } else {
-      L.setPosition?.(p.x, p.y, p.z);
-      L.setOrientation?.(_fwd.x, _fwd.y, _fwd.z, _up.x, _up.y, _up.z);
+      _v.copy(p).sub(this._lpPrev).divideScalar(dt);
+      if (_v.lengthSq() > 250 * 250) _v.set(0, 0, 0); // camera snap / respawn: not real motion
+      this.listenerVel.lerp(_v, 1 - Math.exp(-dt * 10));
+      this._lpPrev.copy(p);
+    }
+    this.listenerPos.copy(p);
+    const L = this.ctx.listener;
+    if (!L) return;
+    _fwd.set(0, 0, -1).applyQuaternion(cam.quaternion);
+    _up.set(0, 1, 0).applyQuaternion(cam.quaternion);
+    const t = this.ctx.currentTime;
+    if (L.positionX) {
+      const tc = 0.015;
+      L.positionX.setTargetAtTime(finite(p.x), t, tc);
+      L.positionY.setTargetAtTime(finite(p.y), t, tc);
+      L.positionZ.setTargetAtTime(finite(p.z), t, tc);
+      L.forwardX.setTargetAtTime(finite(_fwd.x), t, tc);
+      L.forwardY.setTargetAtTime(finite(_fwd.y), t, tc);
+      L.forwardZ.setTargetAtTime(finite(_fwd.z, -1), t, tc);
+      L.upX.setTargetAtTime(finite(_up.x), t, tc);
+      L.upY.setTargetAtTime(finite(_up.y, 1), t, tc);
+      L.upZ.setTargetAtTime(finite(_up.z), t, tc);
+    } else {
+      L.setPosition?.(finite(p.x), finite(p.y), finite(p.z));
+      L.setOrientation?.(finite(_fwd.x), finite(_fwd.y), finite(_fwd.z, -1), finite(_up.x), finite(_up.y, 1), finite(_up.z));
+    }
+  }
+
+  /** How boxed-in the listener is by buildings (0 open .. 1 street canyon) + distance to the nearest face. */
+  _scanEnclosure() {
+    const L = this.listenerPos;
+    const R = 90;
+    let sum = 0;
+    let near = 1e9;
+    const list = this.game.destruction?.buildings;
+    if (list?.length) {
+      for (const b of list) {
+        if (b.state === 'destroyed' || !b.pos) continue;
+        const dist = Math.hypot(b.pos.x - L.x, b.pos.z - L.z) - Math.max(b.w, b.d) * 0.5;
+        if (dist > R) continue;
+        const above = b.pos.y + b.h - L.y;
+        if (above <= 0) continue;
+        sum += Math.min(1, above / 30) * (1 - Math.max(0, dist) / R);
+        if (dist < near) near = dist;
+      }
+    } else {
+      for (const b of this.game.world?.buildings ?? []) {
+        if (!b.position || !b.size) continue;
+        const dist = Math.hypot(b.position.x - L.x, b.position.z - L.z) - Math.max(b.size.x, b.size.z) * 0.5;
+        if (dist > R) continue;
+        const above = b.size.y - L.y;
+        if (above <= 0) continue;
+        sum += Math.min(1, above / 30) * (1 - Math.max(0, dist) / R);
+        if (dist < near) near = dist;
+      }
+    }
+    this.enclosure = Math.min(1, sum / 5);
+    this.nearestWall = near;
+    const t = this.ctx.currentTime;
+    const e = this.enclosure;
+    this.reverbWet?.gain.setTargetAtTime(0.1 + 0.6 * e, t, 0.8);
+    if (this.echo) {
+      this.echoOut.gain.setTargetAtTime(e * (near < 60 ? 0.32 : 0.16), t, 0.8);
+      this.echo.delayTime.setTargetAtTime(Math.max(0.05, Math.min(0.42, (2 * Math.max(near, 6)) / SOUND_SPEED)), t, 0.5);
     }
   }
 
   // ------------------------------------------------------------ per-frame
-  update(dt) {
+  update(dt = 1 / 60) {
     if (!this.ready) return;
-    this._rayBudget = 6;
-    this._occluded = 0;
-    const ldt = this.game.paused ? 0 : dt;
-    this._updateListener(ldt);
+    try {
+      this._updateListener(dt);
+      this._encT -= dt;
+      if (this._encT <= 0) {
+        this._encT = 0.4;
+        this._scanEnclosure();
+      }
+    } catch (e) {
+      if (import.meta.env?.DEV) console.warn('audio listener', e);
+    }
     for (const h of this.loops) {
       if (!h.inner) this._startLoop(h);
-      else this._applyLoop(h, 0.06, ldt);
+      else this._applyLoop(h, dt);
     }
-    const t = this.ctx.currentTime;
     const paused = this.game.paused;
     if (this._amb) {
       const hero = this.game.hero;
       const speed = hero ? hero.velocity.length() : 0;
       const alt = hero ? Math.max(0, hero.position.y) : 120;
-      const k = Math.min(1, speed / 90 + alt / 400);
-      this._amb.wind.out?.input.gain.setTargetAtTime((0.1 + k * 0.9) * (paused ? 0.3 : 1), t, 0.3);
-      this._amb.wind.inner?.setPitch(0.8 + k * 1.6);
-      this._amb.traffic.out?.input.gain.setTargetAtTime(0.35 * (1 - Math.min(1, alt / 250)) * (paused ? 0.3 : 1), t, 0.5);
+      const t = Math.min(1, speed / 90 + alt / 400);
+      this._amb.wind.out?.input.gain.setTargetAtTime((0.1 + t * 0.9) * (paused ? 0.3 : 1), this.ctx.currentTime, 0.3);
+      this._amb.wind.inner?.setPitch(0.8 + t * 1.6);
+      this._amb.traffic.out?.input.gain.setTargetAtTime((0.35 * (1 - Math.min(1, alt / 250))) * (paused ? 0.3 : 1), this.ctx.currentTime, 0.5);
     }
-    this._envT -= dt;
-    if (this._envT <= 0) {
-      this._envT = 0.4;
-      this._evalEnvironment();
-    }
-    this._musicT -= dt;
-    if (this._musicT <= 0) {
-      this._musicT = 0.5;
-      this._evalMusic();
-      if (this._pausedWas !== paused) {
-        this._pausedWas = paused;
-        this.musicGain.gain.setTargetAtTime(this.musicVolume * (paused ? 0.5 : 1), t, 0.3);
+    if (this.music) {
+      try {
+        if (!!paused !== this._musicPaused) {
+          this._musicPaused = !!paused;
+          this.music.setVolume(this.musicVolume * (paused ? 0.45 : 1));
+        }
+        this.music.update(dt);
+      } catch (e) {
+        if (import.meta.env?.DEV) console.warn('music', e);
       }
     }
-    this.music?.update();
   }
-
-  /** Test/debug snapshot. */
-  debug() {
-    const nums = [];
-    if (this.ctx) {
-      nums.push(this.master.gain.value, this.reverbSend.gain.value, this.duckGain.gain.value, this.musicGain.gain.value);
-      for (const h of this.loops) if (h.out) nums.push(h.out.input.gain.value, h.out.lp.frequency.value, h.doppler);
-      for (const l of Object.values(this.music?.layer ?? {})) nums.push(l.gain.value);
-    }
-    return {
-      state: this.ctx?.state ?? 'none',
-      voices: this.voices.length,
-      loops: this.loops.size,
-      reverbWet: +this.reverbWet.toFixed(3),
-      music: this.music ? { state: this.music.state, pending: this.music.pending, step: this.music.step } : null,
-      duck: this.duckGain ? +this.duckGain.gain.value.toFixed(3) : null,
-      hrtf: !!this.hrtf,
-      nan: nums.some((n) => !Number.isFinite(n)),
-    };
-  }
-}
-
-const LOUD_LOOPS = new Set(['beam', 'thruster', 'freeze', 'missile', 'laser', 'jet', 'engine', 'boost', 'heat', 'heat_vision']);
-
-function setPannerPos(pn, p) {
-  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z)) return;
-  if (pn.positionX) {
-    if (!pn._placed) {
-      // first placement: jump there (a ramp would sweep in from the origin)
-      pn.positionX.value = p.x;
-      pn.positionY.value = p.y;
-      pn.positionZ.value = p.z;
-      pn._placed = true;
-      return;
-    }
-    const t = pn.context.currentTime;
-    pn.positionX.setTargetAtTime(p.x, t, 0.015);
-    pn.positionY.setTargetAtTime(p.y, t, 0.015);
-    pn.positionZ.setTargetAtTime(p.z, t, 0.015);
-  } else pn.setPosition?.(p.x, p.y, p.z);
-}
-
-/**
- * Procedural city/room impulse response: a pre-delay, a cluster of early "façade slap" reflections, then an
- * exponentially decaying noise tail whose high end darkens over time. Stereo channels are decorrelated.
- */
-function makeImpulse(ctx, seconds, channels) {
-  const rate = ctx.sampleRate;
-  const len = Math.floor(rate * seconds);
-  const buf = ctx.createBuffer(channels, len, rate);
-  const pre = Math.floor(rate * 0.012);
-  for (let c = 0; c < channels; c++) {
-    const d = buf.getChannelData(c);
-    let lp = 0;
-    for (let i = pre; i < len; i++) {
-      const k = i / len;
-      const env = Math.pow(1 - k, 2.2) * Math.exp(-(i / rate) * 2.2);
-      const damp = 0.85 - 0.75 * k; // one-pole coefficient: brighter early, darker late
-      lp += (Math.random() * 2 - 1 - lp) * damp;
-      d[i] = lp * env * 0.5;
-    }
-    for (let r = 0; r < 9; r++) {
-      const at = pre + Math.floor(rate * (0.008 + Math.random() * 0.09));
-      if (at < len) d[at] += (Math.random() < 0.5 ? -1 : 1) * (0.6 - r * 0.05);
-    }
-  }
-  return buf;
 }
 
 function buildingPos(b) {

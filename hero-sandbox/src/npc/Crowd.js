@@ -11,7 +11,7 @@ import { createCapsule, toRagdoll, toKinematic } from './bodies.js';
  */
 const BUDGET = { low: 25, medium: 50, high: 90 };
 const RESERVE = 6;
-const SPAWN_MIN = 28;
+const SPAWN_MIN = 35;
 const SPAWN_MAX = 135;
 const DESPAWN = 155;
 const NEAR = 60;
@@ -161,7 +161,7 @@ export class Crowd {
 
   /** Spawn one civilian in the ring around focus. */
   _spawn(c, fx, fz, initial) {
-    if (!this.nav.randomWalkPoint(fx, fz, initial ? 6 : SPAWN_MIN, initial ? 100 : SPAWN_MAX, _v)) return false;
+    if (!this.nav.randomWalkPoint(fx, fz, initial ? 6 : SPAWN_MIN, SPAWN_MAX, _v)) return false;
     this._activate(c, _v.x, _v.y, _v.z);
     return true;
   }
@@ -269,7 +269,6 @@ export class Crowd {
       if (d > r) continue;
       const f = power * (1 - d / r);
       if (f < 15) continue;
-      if (info.kind === 'ice' && f < 250) continue; // frost freezes (NPCManager status), doesn't bowl people over
       _dir.set(dx, 0, dz);
       if (_dir.lengthSq() < 1e-4) _dir.set(Math.random() - 0.5, 0, Math.random() - 0.5);
       _dir.normalize();
@@ -332,20 +331,7 @@ export class Crowd {
           this.panic(c.pos.x, c.pos.z, 18, 6);
         }
       }
-      let k = 1;
-      if (c.frozen > 0 || c.slowT > 0 || c.burnT > 0) {
-        k = this.mgr.statusTick(c, step);
-        if (c.burnT > 0 && (c.state === 'walk' || c.state === 'idle' || (c.state === 'flee' && c.stateTime > 2))) {
-          // on fire: run around in panic (no injuries modelled — teen rating)
-          c.state = 'flee';
-          c.stateTime = 0;
-          c.panicDur = c.burnT + 2;
-          c.speed = 5.5;
-          c.flee.set(c.pos.x + (Math.random() - 0.5) * 4, 0, c.pos.z + (Math.random() - 0.5) * 4);
-          this._fleeGoal(c);
-        }
-      }
-      this._tick(c, step * k);
+      this._tick(c, step);
       this._render(c);
     }
     this.torso.instanceMatrix.needsUpdate = true;

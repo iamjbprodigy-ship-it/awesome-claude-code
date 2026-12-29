@@ -1,307 +1,495 @@
 import * as THREE from 'three';
-import { FOG, SKY_GLSL, CLOUD_GLSL, CLOUD_H, skyRadiance } from './atmosphere.js';
-import { noiseTexture, kelvinToRGB } from './noise.js';
 
 /**
- * Physical sky (Rayleigh + Mie + ozone single scattering), procedural cloud deck, sun / moon discs,
- * twinkling stars, Kelvin-temperature sun & moon light, sky-tinted hemisphere fill, exponential
- * height fog coloured from the sky horizon (warm inscatter toward the sun) and a throttled PMREM
- * environment map re-rendered from the same sky shader.
+ * Sky dome (scattering-style gradient, sun + halo, drifting procedural clouds, moon, twinkling stars,
+ * lightning glow), height fog, hemisphere/sun lights that follow the sky, and an occasionally refreshed
+ * PMREM environment map (so glass/metal materials of other systems reflect the current sky).
  *
- * Output is linear HDR (the RenderPipeline tone-maps + auto-exposes once in its composite pass).
+ * Weather (src/world/Weather.js) feeds clouds / rain / lightning through setWeather() and the
+ * uCloudOffset uniform. Time of day is driven by City (city.timeOfDay, dayLength, daySpeed, setTimeOfDay).
  */
+
+// ------------------------------------------------------------------ height fog (global chunk patch)
+// Fog is denser near the ground and thins with altitude (analytic exponential height fog integrated along
+// the view ray). Works for every built-in material and any ShaderMaterial that includes the standard
+// fog_pars_vertex / fog_vertex / fog_pars_fragment / fog_fragment chunks (mvPosition must exist, as the
+// stock fog_vertex already requires). Linear THREE.Fog: near/far keep their meaning at street level.
+if (!THREE.ShaderChunk.__heightFog) {
+  THREE.ShaderChunk.__heightFog = true;
+  THREE.ShaderChunk.fog_pars_vertex = /* glsl */ `
+#ifdef USE_FOG
+	varying float vFogDepth;
+	varying vec3 vFogWorldRel;
+#endif
+`;
+  THREE.ShaderChunk.fog_vertex = /* glsl */ `
+#ifdef USE_FOG
+	vFogDepth = - mvPosition.z;
+	vFogWorldRel = mvPosition.xyz * mat3( viewMatrix ); // camera -> vertex offset in world axes
+#endif
+`;
+  THREE.ShaderChunk.fog_pars_fragment = /* glsl */ `
+#ifdef USE_FOG
+	uniform vec3 fogColor;
+	varying float vFogDepth;
+	varying vec3 vFogWorldRel;
+	#ifndef HFOG_K
+		#define HFOG_K 0.022
+		#define HFOG_DENSITY 1.0
+	#endif
+	#ifdef FOG_EXP2
+		uniform float fogDensity;
+	#else
+		uniform float fogNear;
+		uniform float fogFar;
+	#endif
+#endif
+`;
+  THREE.ShaderChunk.fog_fragment = /* glsl */ `
+#ifdef USE_FOG
+	float fogDist = length( vFogWorldRel );
+	float fogY0 = max( cameraPosition.y, -20.0 );
+	float fogY1 = max( cameraPosition.y + vFogWorldRel.y, -20.0 );
+	float fogDy = fogY1 - fogY0;
+	float fogE0 = exp( - HFOG_K * fogY0 );
+	float fogE1 = exp( - HFOG_K * fogY1 );
+	float fogAvg = abs( fogDy ) > 0.5 ? ( fogE0 - fogE1 ) / ( HFOG_K * fogDy ) : 0.5 * ( fogE0 + fogE1 );
+	fogAvg = clamp( fogAvg, 0.0, 1.6 );
+	#ifdef FOG_EXP2
+		float fogFactor = 1.0 - exp( - fogDensity * fogDensity * fogDist * fogDist * ( 0.35 + 0.65 * fogAvg ) );
+	#else
+		float fogThin = 1.0 - min( fogAvg, 1.0 );
+		float fogLin = smoothstep( fogNear, fogFar * ( 1.0 + 0.5 * fogThin ), fogDist );
+		float fogHaze = 1.0 - exp( - fogDist * fogAvg * HFOG_DENSITY / fogFar );
+		float fogFactor = max( max( fogLin, fogHaze ), smoothstep( fogFar * 1.3, fogFar * 1.8, fogDist ) );
+	#endif
+	gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogFactor );
+#endif
+`;
+}
+
+// ------------------------------------------------------------------ sky shader
 const skyVert = /* glsl */ `
 varying vec3 vDir;
 void main() {
   vDir = normalize(position);
   vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-#ifdef ENV
-  gl_Position = p;
-#else
   gl_Position = p.xyww; // at far plane
-#endif
 }`;
 
 const skyFrag = /* glsl */ `
-${SKY_GLSL}
-${CLOUD_GLSL}
-uniform vec3 uCloudLit;
-uniform vec3 uCloudAmb;
-uniform vec2 uCamXZ;
-uniform float uCamY;
-uniform float uTime;
-uniform vec3 uFogCol;
-uniform vec3 uFogSunCol;
+#include <common>
+uniform vec3 uSunDir;
+uniform vec3 uZenith;
+uniform vec3 uHorizon;
 uniform vec3 uGround;
-uniform vec3 uMoonCol;
+uniform vec3 uSunColor;
+uniform vec3 uGlow;
+uniform float uNight;
+uniform float uSunset;
+uniform float uTime;
+uniform float uCloudCover;
+uniform vec2 uCloudOffset;
+uniform float uOvercast;
+uniform float uFlash;
+uniform vec3 uFlashDir;
+#ifdef USE_FOG
+uniform vec3 fogColor;
+#endif
 varying vec3 vDir;
 
-float hash3(vec3 p) { return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453); }
-
-vec4 cloudLayer(vec3 d) {
-  if (d.y <= 0.0 || uCloudCover < 0.01) return vec4(0.0);
-  float t = (${CLOUD_H.toFixed(1)} - uCamY) / max(d.y, 0.03);
-  vec2 wp = uCamXZ + d.xz * t;
-  float dens = cloudDensity(wp);
-#ifdef ENV
-  float dens2 = dens;
-#else
-  float dens2 = cloudDensity(wp + uCloudSun.xz * 220.0);
-#endif
-  float mu = dot(d, uSunDir);
-  float silver = (pow(max(mu, 0.0), 14.0) * 1.8 + pow(max(mu, 0.0), 3.0) * 0.25) * (1.0 - dens);
-  vec3 c = uCloudAmb * (1.0 - 0.35 * dens) + uCloudLit * ((1.0 - dens2 * 0.7) * 0.85 + silver);
-  float fade = smoothstep(0.0, 0.1, d.y) * (1.0 - smoothstep(9000.0, 26000.0, t));
-  return vec4(c, clamp(dens * fade, 0.0, 1.0));
+float skyHash3(vec3 p) {
+  p = fract(p * 0.3183099 + 0.1);
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float skyHash2(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+float skyNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = skyHash2(i);
+  float b = skyHash2(i + vec2(1.0, 0.0));
+  float c = skyHash2(i + vec2(0.0, 1.0));
+  float d = skyHash2(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+float skyFbm(vec2 p) {
+  float s = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < CLOUD_OCT; i++) {
+    s += a * skyNoise(p);
+    p = p * 2.03 + vec2(1.7, 9.2);
+    a *= 0.5;
+  }
+  return s;
 }
 
 void main() {
   vec3 d = normalize(vDir);
-  vec3 dh = normalize(vec3(d.x, max(d.y, 0.004), d.z));
-  vec3 col = skyRadiance(dh);
-  float sunVis = smoothstep(-0.03, 0.02, uSunDir.y) * (1.0 - uOvercast);
+  float h = d.y;
+  float hc = max(h, 0.0);
   float mu = dot(d, uSunDir);
-#ifdef ENV
-  col += sunTransmittance(uSunDir.y) * uSunE * 3.0 * smoothstep(0.995, 0.9993, mu) * sunVis;
+  float day = 1.0 - uNight;
+
+  // --- scattering-style gradient: optical depth grows towards the horizon (airmass whitening)
+  vec3 col = mix(uHorizon, uZenith, pow(hc, 0.5));
+  col = mix(col, uHorizon * 1.08, exp(-hc * 16.0) * 0.3 * day);
+  // Rayleigh phase (1 + cos^2): brighter towards and away from the sun
+  col *= 1.0 + 0.2 * day * mu * mu;
+  // overcast: greyer, flatter sky
+  float lum = dot(col, vec3(0.3, 0.55, 0.15));
+  col = mix(col, vec3(lum) * vec3(0.92, 0.95, 1.0), uOvercast * 0.65);
+
+  // Mie forward scattering (Henyey-Greenstein, g = 0.8): sun halo / aureole
+  float g = 0.8;
+  float hg = (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * mu, 1e-4), 1.5);
+  float halo = hg * 0.011 * day * (1.0 - 0.6 * uOvercast);
+
+  // sunrise / sunset glow hugging the horizon, strongest in the sun's azimuth
+  vec2 sh = normalize(uSunDir.xz + vec2(1e-5));
+  vec2 dh = normalize(d.xz + vec2(1e-5));
+  float az = dot(sh, dh);
+  float band = exp(-hc * 5.5);
+  col += uGlow * uSunset * band * (0.22 + 1.15 * pow(max(az, 0.0), 4.0)) * (1.0 - 0.5 * uOvercast);
+  // anti-twilight arch (pink belt) opposite the sun
+  col += vec3(0.32, 0.17, 0.24) * uSunset * pow(max(-az, 0.0), 2.0) * exp(-abs(h - 0.07) * 14.0) * 0.4;
+
+  float cloudA = 0.0;
+  vec3 cloudCol = vec3(0.0);
+#ifndef ENV
+  // --- clouds: fbm on a virtual cloud plane, drifting with the wind
+  if (h > 0.0 && uCloudCover > 0.01) {
+    vec2 cuv = d.xz / (h + 0.08) * 0.55 + uCloudOffset;
+    float n = skyFbm(cuv);
+    float t0 = mix(0.74, 0.3, uCloudCover);
+    cloudA = smoothstep(t0, t0 + 0.22, n) * smoothstep(0.0, 0.14, h);
+    float thick = smoothstep(t0, t0 + 0.45, n);
+    vec3 cDay = mix(vec3(1.0), uSunColor, 0.35) * (1.05 - 0.5 * thick) * (1.0 - 0.45 * uOvercast);
+    cDay += uZenith * 0.22 + uSunColor * hg * 0.02 * (1.0 - thick);
+    cDay += uGlow * uSunset * (0.7 - 0.35 * thick);
+    vec3 cNight = vec3(0.012, 0.014, 0.022) + vec3(0.02, 0.022, 0.032) * (1.0 - thick);
+    cloudCol = mix(cDay, cNight, uNight);
+    float fl = uFlash * (0.4 + 1.6 * pow(max(dot(d, uFlashDir), 0.0), 5.0));
+    cloudCol += vec3(0.8, 0.85, 1.0) * fl * (1.2 - 0.6 * thick);
+  }
 #else
-  // sun disc (HDR, blooms) + a tight aureole
-  col += sunTransmittance(uSunDir.y) * uSunE * (70.0 * smoothstep(0.99955, 0.99975, mu) + 0.5 * pow(max(mu, 0.0), 400.0)) * sunVis;
-  // moon disc with a little crater mottling
-  float mm = dot(d, uMoonDir);
-  float crater = texture2D(uCloudTex, (d.xz - uMoonDir.xz) * 22.0).b;
-  col += uMoonCol * smoothstep(0.99962, 0.99978, mm) * (1.2 + 0.9 * crater) * uNight * (1.0 - uOvercast * 0.9);
-  col += uMoonCol * pow(max(mm, 0.0), 90.0) * 0.04 * uNight * (1.0 - uOvercast);
-  // stars
-  vec3 q = floor(d * 360.0);
-  float hs = hash3(q);
-  float st = step(0.9968, hs) * (0.55 + 0.45 * sin(uTime * (2.0 + hs * 5.0) + hs * 80.0));
-  col += vec3(0.9, 0.95, 1.0) * st * uNight * smoothstep(0.03, 0.3, d.y) * 1.3 * (1.0 - uOvercast);
+  if (h > 0.0) {
+    cloudA = uCloudCover * 0.55 * smoothstep(0.0, 0.14, h);
+    vec3 cAvg = mix(vec3(1.0), uSunColor, 0.35) * 0.8 * (1.0 - 0.45 * uOvercast) + uZenith * 0.22;
+    cloudCol = mix(cAvg, vec3(0.015, 0.018, 0.028), uNight);
+  }
 #endif
-  vec4 cl = cloudLayer(d);
-  col = mix(col, cl.rgb + vec3(0.6, 0.65, 1.0) * uLightning * 1.5, cl.a);
-  // seamless horizon: blend into the height-fog colour (with its warm inscatter lobe)
-  vec3 fogT = mix(uFogCol, uFogSunCol, pow(max(dot(normalize(vec3(d.x, 0.0, d.z) + 1e-5), uSunDir), 0.0), 6.0));
+
+  // sun halo + disc, hidden behind clouds
+  float vis = 1.0 - cloudA;
+  col += uSunColor * halo * (0.35 + 0.65 * vis);
+  float disc = smoothstep(0.99935, 0.99968, mu);
+  col += uSunColor * disc * 12.0 * (1.0 - uNight * 0.9) * vis * (1.0 - uOvercast * 0.8);
+
+  // moon (opposite the sun) with soft glow and a little surface detail
+  vec3 md = -uSunDir;
+  float m = dot(d, md);
+  float moonDisc = smoothstep(0.99935, 0.99962, m);
+  float moonTex = 0.82 + 0.18 * skyNoise(d.xy * 1400.0 + d.z * 700.0);
+  col += vec3(0.78, 0.82, 0.95) * moonDisc * moonTex * 2.6 * uNight * (1.0 - 0.85 * cloudA);
+  float mg = max(m, 0.0);
+  col += vec3(0.25, 0.3, 0.45) * (pow(mg, 90.0) * 0.25 + pow(mg, 900.0) * 0.5) * uNight * (1.0 - 0.5 * uOvercast);
+
+#ifndef ENV
+  // twinkling stars (soft points inside a 3D hash grid)
+  vec3 sp = d * 360.0;
+  vec3 q = floor(sp);
+  float r = skyHash3(q);
+  vec3 f = fract(sp) - 0.5;
+  vec3 ft = f - d * dot(f, d);
+  float pt = 1.0 - smoothstep(0.08, 0.42, length(ft));
+  float tw = 0.6 + 0.4 * sin(uTime * (1.3 + 4.0 * fract(r * 91.7)) + r * 628.0);
+  vec3 starTint = mix(vec3(1.0, 0.86, 0.72), vec3(0.75, 0.86, 1.0), fract(r * 13.1));
+  float star = step(0.9968, r) * (0.45 + 0.55 * fract(r * 57.3)) * pt * tw;
+  col += starTint * star * uNight * smoothstep(0.02, 0.25, h) * 2.2 * (1.0 - cloudA) * (1.0 - uOvercast);
+
+  // lightning lights up the whole sky (strongest towards the strike)
+  col += vec3(0.6, 0.66, 0.85) * uFlash * (0.25 + 0.9 * pow(max(dot(d, uFlashDir), 0.0), 4.0));
+#endif
+
+  col = mix(col, cloudCol, cloudA * 0.94);
+
 #ifdef ENV
-  if (d.y < 0.0) col = mix(fogT, uGround, smoothstep(0.0, -0.2, d.y));
-  else col = mix(col, fogT, 1.0 - smoothstep(-0.01, 0.08, d.y));
-#else
-  col = mix(col, fogT, 1.0 - smoothstep(-0.015, 0.07 + 0.12 * uOvercast, d.y));
+  col = h < 0.0 ? mix(uHorizon, uGround, 1.0 - smoothstep(-0.15, 0.0, h)) : col;
 #endif
   gl_FragColor = vec4(col, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
+#if defined(USE_FOG) && !defined(ENV)
+  // blend into the exact fog colour at/below the horizon so fogged geometry meets the sky seamlessly
+  float fh = 1.0 - smoothstep(-0.02, 0.16, h);
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, fh);
+#endif
 }`;
 
-const sstep = THREE.MathUtils.smoothstep;
-const MOON_TINT = new THREE.Color(0.78, 0.88, 1.15);
+const lerpC = (out, a, b, t) => out.copy(a).lerp(b, t);
+const C = (h) => new THREE.Color(h);
+const PAL = {
+  zenithNight: C(0x02050d), zenithTwilight: C(0x23305c), zenithDay: C(0x2463b8),
+  horizonNight: C(0x0a1222), horizonTwilight: C(0x3a3f6e), horizonDay: C(0xbcd4ec), horizonSunset: C(0xff9450),
+  fogNight: C(0x0a1120), fogDay: C(0xb2c8dd), fogSunset: C(0xdc9a76), fogRain: C(0x7e8894),
+  sunLow: C(0xff7a38), sunMid: C(0xffc58a), sunHigh: C(0xfff4e4), moon: C(0x8ea6e8),
+  hemiSkyDay: C(0xd6e8ff), hemiSkyNight: C(0x4a5a8a), hemiGroundDay: C(0x5b544a), hemiGroundNight: C(0x1a1a22),
+  ground: C(0x4b4842), glow: C(0xff7a30), white: C(0xffffff),
+};
+const lumOf = (c) => c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
 
 export class SkySystem {
   constructor(game) {
     this.game = game;
     const q = game.quality;
-    this.quality = q;
-    this.cloudTex = noiseTexture();
     this.uniforms = {
       uSunDir: { value: new THREE.Vector3(0, 1, 0) },
-      uMoonDir: { value: new THREE.Vector3(0, -1, 0) },
-      uSunE: { value: 16 },
-      uMoonE: { value: 0.12 },
+      uZenith: { value: new THREE.Color() },
+      uHorizon: { value: new THREE.Color() },
+      uGround: { value: PAL.ground.clone() },
+      uSunColor: { value: new THREE.Color() },
+      uGlow: { value: PAL.glow.clone() },
       uNight: { value: 0 },
-      uHaze: { value: 1 },
-      uOvercast: { value: 0 },
-      uOvercastCol: { value: new THREE.Color(0.5, 0.52, 0.55) },
-      uNightCol: { value: new THREE.Color(0.0018, 0.0032, 0.0075) },
-      uTwilight: { value: 0 },
-      uLightning: { value: 0 },
-      uCloudTex: { value: this.cloudTex },
-      uCloudOff: { value: new THREE.Vector2() },
-      uCloudCover: { value: 0.35 },
-      uCloudSun: { value: new THREE.Vector3(0, 1, 0) },
-      uCloudShadow: { value: 0.55 },
-      uCloudLit: { value: new THREE.Color() },
-      uCloudAmb: { value: new THREE.Color() },
-      uCamXZ: { value: new THREE.Vector2() },
-      uCamY: { value: 0 },
+      uSunset: { value: 0 },
       uTime: { value: 0 },
-      uFogCol: { value: new THREE.Color() },
-      uFogSunCol: { value: new THREE.Color() },
-      uGround: { value: new THREE.Color(0.05, 0.05, 0.045) },
-      uMoonCol: { value: kelvinToRGB(4100).multiply(MOON_TINT).multiplyScalar(1.1) },
+      uCloudCover: { value: 0.32 },
+      uCloudOffset: { value: new THREE.Vector2(0, 0) },
+      uOvercast: { value: 0 },
+      uFlash: { value: 0 },
+      uFlashDir: { value: new THREE.Vector3(0, 1, 0) },
     };
-    /** Cloud-shadow uniforms other materials may sample (see City.cloudShadowUniforms). */
-    this.cloudUniforms = {
-      uCloudTex: this.uniforms.uCloudTex, uCloudOff: this.uniforms.uCloudOff, uCloudCover: this.uniforms.uCloudCover,
-      uCloudSun: this.uniforms.uCloudSun, uCloudShadow: this.uniforms.uCloudShadow,
-    };
+    const defines = { CLOUD_OCT: q === 'high' ? 5 : q === 'medium' ? 4 : 3 };
+    const fogU = THREE.UniformsUtils.clone(THREE.UniformsLib.fog);
     this.material = new THREE.ShaderMaterial({
-      uniforms: this.uniforms, vertexShader: skyVert, fragmentShader: skyFrag, side: THREE.BackSide, depthWrite: false,
+      uniforms: { ...this.uniforms, ...fogU },
+      vertexShader: skyVert,
+      fragmentShader: skyFrag,
+      defines,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: true,
     });
     this.dome = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), this.material);
     this.dome.frustumCulled = false;
     this.dome.renderOrder = -1000;
     this.dome.name = 'sky';
 
-    // environment map (reflections / IBL for PBR materials owned by everyone)
+    // environment map (reflections for PBR materials owned by others)
     this.envEnabled = true;
     this.envScene = new THREE.Scene();
     const envMat = new THREE.ShaderMaterial({
-      uniforms: this.uniforms, vertexShader: skyVert, fragmentShader: skyFrag, side: THREE.BackSide, depthWrite: false, defines: { ENV: '' },
+      uniforms: this.uniforms,
+      vertexShader: skyVert.replace('gl_Position = p.xyww;', 'gl_Position = p;'),
+      fragmentShader: skyFrag,
+      side: THREE.BackSide,
+      depthWrite: false,
+      defines: { ...defines, ENV: '' },
     });
     this.envScene.add(new THREE.Mesh(new THREE.SphereGeometry(10, 24, 12), envMat));
     this.pmrem = new THREE.PMREMGenerator(game.renderer);
     this.envRT = null;
     this.lastEnvT = -1;
-    this.lastEnvKey = 0;
-    this.envEvery = q === 'low' ? 0.04 : 0.015; // fractions of a day (600 s day: 24 s / 9 s)
+    this.envEvery = q === 'low' ? 0.05 : 0.02; // legacy (fraction of a day); refresh is now angle based
+    this.envAngle = THREE.MathUtils.degToRad(q === 'low' ? 6 : 3); // re-bake when the sun moved this much
+    this._envSun = new THREE.Vector3(0, -2, 0); // impossible direction -> first call bakes
+    this._envOvercast = -1;
 
     this.hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1);
     this.sun = new THREE.DirectionalLight(0xffffff, 2.5);
     this.sun.name = 'sun';
+    const shadows = q !== 'low';
+    this.sun.castShadow = shadows;
+    this.shadowHalf = 60;
+    if (shadows) {
+      const size = q === 'high' ? 2048 : 1024;
+      // tighter frustum = sharper shadows near the hero; follow() slides it ahead of the camera
+      this.shadowHalf = q === 'high' ? 75 : 55;
+      this.sun.shadow.mapSize.set(size, size);
+      const cam = this.sun.shadow.camera;
+      cam.left = -this.shadowHalf;
+      cam.right = this.shadowHalf;
+      cam.top = this.shadowHalf;
+      cam.bottom = -this.shadowHalf;
+      cam.near = 1;
+      cam.far = 900;
+      cam.updateProjectionMatrix();
+      this.sun.shadow.bias = -0.0004;
+      this.sun.shadow.normalBias = 0.04;
+    }
+    this.fogNear = 120;
+    this.fogFar = q === 'high' ? 1500 : q === 'medium' ? 1250 : 1000;
 
-    // weather inputs (written by Weather)
-    this.wx = { cover: 0.35, haze: 1, overcast: 0, fogMul: 1, sunDim: 0, lightning: 0, wind: new THREE.Vector2(6, 2) };
+    // weather inputs (Weather calls setWeather() every frame)
+    this.cloudCover = 0.32;
+    this.overcast = 0;
+    this.rain = 0;
+    this.flash = 0;
 
     this.sunDir = new THREE.Vector3();
-    this.moonDir = new THREE.Vector3();
     this.lightDir = new THREE.Vector3();
     this.fogColor = new THREE.Color();
-    this.sunColor = new THREE.Color(); // key-light colour (Kelvin) * 1
-    this.sunsetK = 0;
-    this.dayK = 1;
     this.nightFactor = 0;
-    this._c = new THREE.Color();
+    this._t = new THREE.Vector3();
+    this._r = new THREE.Vector3();
+    this._u = new THREE.Vector3();
+    this._f = new THREE.Vector3();
+    this._fwd = new THREE.Vector3();
+    this._c1 = new THREE.Color();
     this._c2 = new THREE.Color();
-    this._d = new THREE.Vector3();
-    this._gradeBase = null;
   }
 
   addTo(scene) {
     scene.add(this.dome, this.hemi, this.sun, this.sun.target);
-    scene.fog = new THREE.Fog(0x9fbcd8, 500, 2400);
-    scene.background = new THREE.Color(0x9fbcd8);
+    scene.fog = new THREE.Fog(0xaec6dc, this.fogNear, this.fogFar);
+    scene.background = new THREE.Color(0xaec6dc);
     if (this.envEnabled) scene.environmentIntensity = 0.55;
   }
 
+  /**
+   * Weather inputs (Weather calls this every frame).
+   * cloud 0..1 coverage, rain 0..1, flash 0..1 lightning brightness, flashDir unit Vector3 (optional).
+   */
+  setWeather(cloud, rain, flash = 0, flashDir = null) {
+    this.cloudCover = cloud;
+    this.rain = rain;
+    this.overcast = THREE.MathUtils.clamp(Math.max(rain * 1.1, (cloud - 0.55) * 1.6), 0, 1);
+    this.flash = flash;
+    const U = this.uniforms;
+    U.uCloudCover.value = cloud;
+    U.uOvercast.value = this.overcast;
+    U.uFlash.value = flash;
+    if (flashDir) U.uFlashDir.value.copy(flashDir);
+  }
+
   /** t: 0 = midnight, 0.25 = sunrise (east), 0.5 = noon (sun to the south, over the bay), 0.75 = sunset (west). */
-  setTime(t, time = 0) {
+  setTime(t) {
     const a = (t - 0.25) * Math.PI * 2;
     const s = this.sunDir.set(Math.cos(a), Math.sin(a) * 0.88, 0.42).normalize();
     const e = s.y;
-    const U = this.uniforms, W = this.wx;
+    const U = this.uniforms;
+    const ss = THREE.MathUtils.smoothstep;
     U.uSunDir.value.copy(s);
-    const m = this.moonDir.set(-s.x, -s.y * 0.9 + 0.12, -s.z * 0.5 - 0.25).normalize();
-    U.uMoonDir.value.copy(m);
-    U.uTime.value = time;
+    U.uTime.value = this.game.world?.time ?? 0;
+    const oc = this.overcast;
 
-    const dayK = sstep(e, -0.12, 0.3);
-    this.dayK = dayK;
-    this.sunsetK = Math.exp(-(((e - 0.04) / 0.12) ** 2));
-    const night = 1 - sstep(e, -0.16, 0.06);
+    const dayK = ss(e, -0.12, 0.35);
+    const sunsetK = Math.exp(-(((e - 0.03) / 0.13) ** 2));
+    const night = 1 - ss(e, -0.16, 0.06);
     this.nightFactor = night;
     U.uNight.value = night;
-    U.uTwilight.value = sstep(e, -0.24, -0.03) * (1 - sstep(e, -0.03, 0.1));
-    U.uHaze.value = W.haze;
-    U.uOvercast.value = W.overcast;
-    U.uCloudCover.value = W.cover;
-    U.uLightning.value = W.lightning;
-    const grey = 0.55 * sstep(e, -0.1, 0.35) + 0.04 * U.uTwilight.value;
-    U.uOvercastCol.value.setRGB(0.9 * grey + 0.002, 0.94 * grey + 0.003, grey + 0.006);
+    U.uSunset.value = sunsetK;
 
-    // ---- key light: Kelvin sun by day, cool moon by night (ShadowSystem positions it)
-    const overDim = 1 - 0.8 * W.overcast;
-    if (e > -0.03) {
-      const K = THREE.MathUtils.lerp(2000, 5800, sstep(e, 0.0, 0.45));
-      kelvinToRGB(K, this.sunColor);
-      this.lightDir.copy(s);
-      this.sun.color.copy(this.sunColor);
-      this.sun.intensity = 2.9 * sstep(e, -0.03, 0.16) * overDim;
-    } else {
-      this.lightDir.copy(m);
-      if (this.lightDir.y < 0.25) { this.lightDir.y = 0.25; this.lightDir.normalize(); }
-      this.sunColor.copy(U.uMoonCol.value).multiplyScalar(1 / 1.1);
-      this.sun.color.copy(this.sunColor);
-      this.sun.intensity = 0.42 * sstep(-e, 0.03, 0.2) * (1 - 0.7 * W.overcast);
+    // zenith: deep blue by day, indigo twilight, near-black night
+    const z = U.uZenith.value;
+    if (e > 0) lerpC(z, PAL.zenithTwilight, PAL.zenithDay, ss(e, 0, 0.35));
+    else lerpC(z, PAL.zenithTwilight, PAL.zenithNight, ss(-e, 0, 0.2));
+    // horizon: pale by day, orange where the sun crosses it, violet just after sunset
+    const h = U.uHorizon.value;
+    if (e > -0.02) lerpC(h, PAL.horizonTwilight, PAL.horizonDay, ss(e, -0.02, 0.3));
+    else lerpC(h, PAL.horizonTwilight, PAL.horizonNight, ss(-e, 0.02, 0.2));
+    h.lerp(PAL.horizonSunset, sunsetK * 0.8);
+    // glow: deep red-orange when the sun touches the horizon, golden a bit higher up
+    U.uGlow.value.copy(PAL.glow).lerp(PAL.sunMid, ss(e, 0.02, 0.2) * 0.6);
+
+    lerpC(this.fogColor, PAL.fogNight, PAL.fogDay, dayK).lerp(PAL.fogSunset, sunsetK * 0.45);
+    if (oc > 0) {
+      // rain: grey, flatter haze (keeps the day/night brightness)
+      this._c1.copy(PAL.fogRain).multiplyScalar(THREE.MathUtils.lerp(0.18, 1, dayK));
+      this.fogColor.lerp(this._c1, oc * 0.6);
     }
-    U.uCloudSun.value.copy(this.lightDir);
-    U.uCloudShadow.value = 0.6 * sstep(e, -0.02, 0.12) * (1 - 0.85 * W.overcast);
+    // sun colour: red at the horizon -> amber -> warm white
+    const sc = U.uSunColor.value;
+    if (e < 0.12) lerpC(sc, PAL.sunLow, PAL.sunMid, ss(e, -0.02, 0.12));
+    else lerpC(sc, PAL.sunMid, PAL.sunHigh, ss(e, 0.12, 0.45));
 
-    // ---- sky-derived colours (JS port of the shader model)
-    const d = this._d;
-    const zen = skyRadiance(d.set(0, 1, 0), U, this._c);
-    const zr = zen.r, zg = zen.g, zb = zen.b;
-    let shx = s.x, shz = s.z;
-    const sl = Math.hypot(shx, shz) || 1;
-    shx /= sl; shz /= sl;
-    const away = skyRadiance(d.set(-shx, 0.05, -shz).normalize(), U, this._c2);
-    const side = skyRadiance(d.set(-shz, 0.05, shx).normalize(), U, this._c);
-    this.fogColor.copy(away).lerp(side, 0.5);
-    const toward = skyRadiance(d.set(shx, 0.05, shz).normalize(), U, this._c);
-    const fl = Math.max(this.fogColor.r, this.fogColor.g, this.fogColor.b) * 2.2 + 1e-4;
-    const tl = Math.max(toward.r, toward.g, toward.b);
-    if (tl > fl) toward.multiplyScalar(fl / tl);
-    U.uFogCol.value.copy(this.fogColor);
-    U.uFogSunCol.value.copy(toward);
-    FOG.sunColor[0] = toward.r; FOG.sunColor[1] = toward.g; FOG.sunColor[2] = toward.b;
-    FOG.sunDir[0] = s.x; FOG.sunDir[1] = s.y; FOG.sunDir[2] = s.z;
-    FOG.height[0] = 0.0008 * W.fogMul * (1 + 0.6 * night);
     const scene = this.game.scene;
-    scene.fog.color.copy(this.fogColor);
-    scene.background.copy(this.fogColor);
+    if (scene.fog) {
+      scene.fog.color.copy(this.fogColor);
+      scene.fog.near = this.fogNear * (1 - 0.5 * this.rain);
+      scene.fog.far = this.fogFar * (1 - 0.42 * this.rain);
+    }
+    if (scene.background?.isColor) scene.background.copy(this.fogColor);
 
-    // ---- cloud lighting
-    const sunE = this.sun.intensity;
-    U.uCloudLit.value.copy(this.sunColor).multiplyScalar(sunE * 0.38);
-    U.uCloudAmb.value.setRGB(zr * 0.5 + this.fogColor.r * 0.6, zg * 0.5 + this.fogColor.g * 0.6, zb * 0.5 + this.fogColor.b * 0.6);
+    // key light: sun by day, moon by night; clouds dim it
+    if (e > -0.03) {
+      this.lightDir.copy(s);
+      this.sun.color.copy(sc);
+      this.sun.intensity = 2.8 * ss(e, -0.03, 0.18) * (1 - 0.7 * oc);
+    } else {
+      this.lightDir.copy(s).negate();
+      this.lightDir.y = Math.max(this.lightDir.y, 0.25);
+      this.lightDir.normalize();
+      this.sun.color.copy(PAL.moon);
+      this.sun.intensity = 0.55 * ss(-e, 0.03, 0.2) * (1 - 0.6 * oc);
+    }
 
-    // ---- hemisphere fill tinted by the sky; ground bounce from the sun
-    const hr = zr * 0.45 + this.fogColor.r * 0.55, hg = zg * 0.45 + this.fogColor.g * 0.55, hb = zb * 0.45 + this.fogColor.b * 0.55;
-    const hmax = Math.max(hr, hg, hb, 1e-5);
-    const lum = hr * 0.2126 + hg * 0.7152 + hb * 0.0722;
-    this.hemi.color.setRGB(hr / hmax, hg / hmax, hb / hmax, THREE.LinearSRGBColorSpace);
-    if (night > 0.5) this.hemi.color.lerp(this._c.setRGB(0.42, 0.52, 0.85, THREE.LinearSRGBColorSpace), (night - 0.5) * 2);
-    this.hemi.groundColor.copy(this.sunColor).multiplyScalar(0.3 * sunE / 2.9 + 0.04).multiply(this._c.setRGB(0.55, 0.5, 0.42));
-    this.hemi.intensity = Math.max(Math.min(lum * 1.9, 1.35), THREE.MathUtils.lerp(0.18, 0.42, night));
-    U.uGround.value.copy(this.hemi.groundColor).multiplyScalar(0.35);
-    if (this.envEnabled) scene.environmentIntensity = THREE.MathUtils.lerp(0.65, 0.9, night) * (1 + 0.3 * W.overcast);
-
-    this._grade(night, W);
+    // sky light: hue from the actual sky gradient (half-desaturated), brightness from the day/night palette
+    const target = lerpC(this._c2, PAL.hemiSkyNight, PAL.hemiSkyDay, dayK);
+    const sky = this._c1.copy(z).lerp(h, 0.45);
+    const grey = lumOf(sky);
+    sky.r = THREE.MathUtils.lerp(grey, sky.r, 0.55);
+    sky.g = THREE.MathUtils.lerp(grey, sky.g, 0.55);
+    sky.b = THREE.MathUtils.lerp(grey, sky.b, 0.55);
+    this.hemi.color.copy(sky).multiplyScalar(lumOf(target) / Math.max(lumOf(sky), 1e-4)).lerp(target, 0.35);
+    // ground bounce: warm at sunrise/sunset, tinted by the sun
+    lerpC(this.hemi.groundColor, PAL.hemiGroundNight, PAL.hemiGroundDay, dayK);
+    this.hemi.groundColor.multiply(this._c1.copy(PAL.white).lerp(sc, 0.3 * (1 - night)));
+    // overcast: flatter, slightly brighter diffuse sky light
+    this.hemi.intensity = THREE.MathUtils.lerp(0.75, 1.15, dayK) * (1 + 0.25 * oc * dayK);
+    if (this.envEnabled) scene.environmentIntensity = THREE.MathUtils.lerp(0.25, 0.55, dayK) * (1 - 0.3 * oc);
+    U.uGround.value.copy(PAL.ground).multiplyScalar(THREE.MathUtils.lerp(0.15, 1, dayK));
   }
 
-  /** Blue-hour / overcast grade, applied as an offset on top of the Rendering agent's base grade. */
-  _grade(night, W) {
-    const g = this.game.renderPipeline?.grade;
-    if (!g) return;
-    if (!this._gradeBase) this._gradeBase = { temperature: g.temperature ?? 0, saturation: g.saturation ?? 1 };
-    const blue = this.uniforms.uTwilight.value;
-    g.temperature = this._gradeBase.temperature + 0.1 * this.sunsetK * (1 - W.overcast) - 0.1 * blue - 0.06 * night;
-    g.saturation = this._gradeBase.saturation * (1 - 0.18 * W.overcast);
-  }
-
-  /** Re-render the PMREM environment occasionally (cheap: a 10 m sphere into a cube map). */
+  /**
+   * Re-render the PMREM environment occasionally (cheap: a 10 m sphere into a cube map): only when the sun
+   * moved more than envAngle since the last bake or cloud cover changed noticeably. Never every frame.
+   */
   updateEnv(t, force = false) {
     if (!this.envEnabled) return;
-    const dt = Math.abs(t - this.lastEnvT);
-    const key = this.wx.cover * 3 + this.wx.overcast * 5;
-    if (!force && Math.min(dt, 1 - dt) < this.envEvery && Math.abs(key - this.lastEnvKey) < 0.25) return;
+    const moved = this._envSun.y < -1.5 || this._envSun.angleTo(this.sunDir) > this.envAngle;
+    const ocChanged = Math.abs(this.overcast - this._envOvercast) > 0.08;
+    if (!force && !moved && !ocChanged) return;
     this.lastEnvT = t;
-    this.lastEnvKey = key;
-    const lightning = this.uniforms.uLightning.value;
-    this.uniforms.uLightning.value = 0;
+    this._envSun.copy(this.sunDir);
+    this._envOvercast = this.overcast;
     const rt = this.pmrem.fromScene(this.envScene, 0, 0.1, 50);
-    this.uniforms.uLightning.value = lightning;
     this.game.scene.environment = rt.texture;
     this.envRT?.dispose();
     this.envRT = rt;
   }
 
-  /** Keep the dome on the camera; feed camera position to the cloud layer; scroll clouds. */
-  follow(camera, dt = 0) {
+  /**
+   * Keep the dome on the camera and the shadow frustum around `focus`, pushed a little ahead of where the
+   * camera looks and texel-snapped so shadows don't shimmer as it moves.
+   */
+  follow(camera, focus) {
     this.dome.position.copy(camera.position);
-    const U = this.uniforms;
-    U.uCamXZ.value.set(camera.position.x, camera.position.z);
-    U.uCamY.value = camera.position.y;
-    const w = this.wx.wind;
-    U.uCloudOff.value.x -= (w.x * 2.2 * dt) / 2600;
-    U.uCloudOff.value.y -= (w.y * 2.2 * dt) / 2600;
+    const sun = this.sun;
+    const f = this._f.copy(this.lightDir).negate(); // light travel direction
+    if (sun.castShadow) {
+      const fw = camera.getWorldDirection(this._fwd);
+      fw.y = 0;
+      const fl = fw.length();
+      const c = this._t.copy(focus);
+      if (fl > 1e-4) c.addScaledVector(fw, (this.shadowHalf * 0.3) / fl);
+      const r = this._r.crossVectors(f, THREE.Object3D.DEFAULT_UP);
+      if (r.lengthSq() < 1e-6) r.set(1, 0, 0);
+      r.normalize();
+      const u = this._u.crossVectors(r, f).normalize();
+      const texel = (this.shadowHalf * 2) / sun.shadow.mapSize.x;
+      const tr = Math.round(c.dot(r) / texel) * texel;
+      const tu = Math.round(c.dot(u) / texel) * texel;
+      const tf = c.dot(f);
+      this._t.copy(r).multiplyScalar(tr).addScaledVector(u, tu).addScaledVector(f, tf);
+    } else this._t.copy(focus);
+    sun.target.position.copy(this._t);
+    sun.position.copy(this._t).addScaledVector(this.lightDir, 400);
+    sun.target.updateMatrixWorld();
   }
 }

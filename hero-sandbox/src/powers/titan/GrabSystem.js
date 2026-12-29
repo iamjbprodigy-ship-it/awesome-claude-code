@@ -165,6 +165,7 @@ export class GrabSystem {
         if (!h.body) return;
       }
     }
+    if (!h.body?.isValid?.()) throw new Error('held body was removed');
     h.body.setNextKinematicTranslation({ x: pos.x, y: pos.y, z: pos.z });
     h.body.setNextKinematicRotation({ x: quat.x, y: quat.y, z: quat.z, w: quat.w });
   }
@@ -184,6 +185,7 @@ export class GrabSystem {
         released = false;
       }
     }
+    if (h.body && !h.body.isValid?.()) h.body = null;
     if (h.body) {
       try {
         if (!h.body.isDynamic()) h.body.setBodyType(R.RigidBodyType.Dynamic, true);
@@ -230,6 +232,7 @@ export class GrabSystem {
       let alive = true;
       let t, v;
       try {
+        if (!p.body.isValid()) throw new Error('gone');
         t = p.body.translation();
         v = p.body.linvel();
       } catch (e) {

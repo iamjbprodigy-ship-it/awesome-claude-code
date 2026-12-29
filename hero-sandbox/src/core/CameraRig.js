@@ -6,30 +6,39 @@ import { G } from './Physics.js';
  *   rig.yaw / rig.pitch      radians; hero movement is relative to yaw
  *   rig.distance             desired boom length (powers may change it, e.g. zoom out when flying fast)
  *   rig.fovKick              extra FOV in degrees added on top of base (speed effect); decays automatically
- *   rig.invertY              invert vertical look (mouse + touch)
  *   rig.aimDirection(out)    world-space direction the crosshair points at
  *   rig.aimPoint(maxDist)    raycast from camera through crosshair -> world point (for beams, punches, throws)
+ *   rig.target               smoothed follow point (read-only)
+ *   rig.lookAhead / rig.speedFov / rig.followStiffness / rig.verticalStiffness   feel tuning
  *
- * Game feel (Game-Feel owner):
- *   rig.punch(dir, strength)     brief positional kick along `dir` (springs back). strength ~0.2..1.5
- *   rig.microShake(amt, dur)     high-frequency rotational jitter (hit confirmation), amt 0..2
- *   rig.aimAssist                touch only: gently pulls yaw toward the nearest enemy near the crosshair while attacking
- *   rig.autoRecenter             touch only: swing behind the hero after RECENTER_DELAY s without look input
- *   Follow uses velocity feed-forward (no trailing at 250 m/s) + look-ahead in the move direction, pulls back and
- *   widens FOV with speed, sits lower for big heroes (hero.scale > 1.2) on the ground, and kicks on big impacts.
+ * Feel:
+ *   - critically damped follow with velocity feed-forward (measured from hero movement, so no lag at
+ *     constant speed and no drift when blocked or paused); vertical is softer than horizontal so steps and
+ *     small hops don't jerk the view
+ *   - look-ahead in the movement direction (more at speed)
+ *   - automatic FOV widening at high speed (speedster, flight) on top of rig.fovKick
+ *   - boom pushed in against static geometry (physics raycast toward the real camera spot), eased back out
+ *   - landing dip, smooth multi-sine shake driven by fx.shakeAmt / fx.shakeTime
  */
 const _off = new THREE.Vector3();
 const _tgt = new THREE.Vector3();
 const _dir = new THREE.Vector3();
-const _v = new THREE.Vector3();
-const _lead = new THREE.Vector3();
+const _want = new THREE.Vector3();
+const _cast = new THREE.Vector3();
+const _la = new THREE.Vector3();
+const _mv = new THREE.Vector3();
+const _r = [0, 0];
+const AXES = ['x', 'y', 'z'];
 
-const RECENTER_DELAY = 2.0; // s without look input before the touch camera swings behind the hero
-const ASSIST_CONE = 0.22; // rad (~12.6°) around the crosshair
-const ASSIST_RATE = 0.9; // rad/s max nudge
-
-const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-const clamp = THREE.MathUtils.clamp;
+/** Exact critically damped step of value x / velocity v toward a target moving at tv. Stable for any dt. */
+function critStep(x, v, target, tv, omega, dt, out) {
+  const e = x - target;
+  const ev = v - tv;
+  const ex = Math.exp(-omega * dt);
+  const temp = (ev + omega * e) * dt;
+  out[0] = target + (e + temp) * ex;
+  out[1] = tv + (ev - omega * temp) * ex;
+}
 
 export class CameraRig {
   constructor(game) {
@@ -44,248 +53,163 @@ export class CameraRig {
     this.fovKick = 0;
     this.sensitivity = 0.0035;
     this.touchSensitivity = 0.006;
-    this.invertY = false;
-    this.aimAssist = true;
-    this.autoRecenter = true;
     this.target = new THREE.Vector3();
 
-    // feel state
-    this.heroVelocity = new THREE.Vector3(); // measured from position deltas (smoothed)
-    this._lastHeroPos = new THREE.Vector3();
-    this._hadHero = null;
-    this._lead = new THREE.Vector3();
-    this._speedPull = 0;
-    this._speedFov = 0;
-    this._lowK = 0;
-    this._punch = new THREE.Vector3();
-    this._punchVel = new THREE.Vector3();
-    this._micro = 0;
-    this._microT = 0;
-    this._assist = null; // current target {position}
-    this._assistT = 0;
-    this._fxT = 0;
+    this.followStiffness = 16; // horizontal spring (1/s); higher = tighter
+    this.verticalStiffness = 9; // vertical spring when grounded (softer)
+    this.lookAhead = 1; // multiplier on movement look-ahead (0 disables)
+    this.speedFov = 1; // multiplier on automatic high-speed FOV widening (0 disables)
 
-    game.events?.on('damage', (d) => this._onDamage(d));
+    this._vel = new THREE.Vector3(); // spring velocity of target
+    this._ahead = new THREE.Vector3(); // damped look-ahead offset
+    this._aheadVel = new THREE.Vector3();
+    this._heroVel = new THREE.Vector3(); // measured hero velocity (smoothed)
+    this._prevHeroPos = new THREE.Vector3();
+    this._snap = true;
+    this._hero = null;
+    this._shakeT = Math.random() * 100;
+    this._autoFov = 0;
+
+    const ev = game.events;
+    ev?.on?.('hero:spawned', () => {
+      this._snap = true;
+    });
+    ev?.on?.('hero:land', ({ speed } = {}) => {
+      // landing dip: kick the vertical spring down, proportional to impact
+      if (!(speed > 4)) return;
+      const s = this.game.hero?.scale ?? 1;
+      this._vel.y -= Math.min(speed * 0.12, 7) * Math.sqrt(s);
+    });
   }
 
-  // ------------------------------------------------------------ public feel API
-  punch(dir, strength = 0.5) {
-    if (!dir || !Number.isFinite(strength)) return;
-    _v.copy(dir);
-    if (_v.lengthSq() < 1e-6) return;
-    _v.normalize();
-    this._punchVel.addScaledVector(_v, clamp(strength, 0, 2) * 9);
-  }
-
-  microShake(amount = 0.5, duration = 0.15) {
-    if (!Number.isFinite(amount)) return;
-    this._micro = Math.max(this._micro * Math.min(this._microT / 0.15, 1), amount);
-    this._microT = Math.max(this._microT, duration);
-  }
-
-  _onDamage(d) {
-    const hero = this.game.hero;
-    if (!hero || !d?.center || d.silent) return;
-    const p = d.power ?? 0;
-    if (p < 1500) return;
-    const now = this.game.time;
-    const scale = hero.scale ?? 1;
-    const dist = hero.position.distanceTo(d.center);
-    const reach = (d.radius ?? 2) * 2 + 12 * scale;
-    const k = clamp(Math.log10(p / 1000) / 1.7, 0.1, 1);
-    if (dist < reach && now - this._fxT > 0.08) {
-      this._fxT = now;
-      const fall = 1 - dist / reach;
-      // kick the camera away from the impact
-      _dir.copy(this.camera.position).sub(d.center);
-      _dir.y = Math.abs(_dir.y) * 0.5 + 0.2;
-      this.punch(_dir, k * fall * 0.9);
-      this.microShake(k * fall * 1.2, 0.12 + 0.1 * k);
-      if (d.fromHero) {
-        // hit confirmation for the player's big hits
-        this.game.renderPipeline?.hitFlash?.(0.15 + 0.35 * k * fall);
-        this.game.renderPipeline?.chromaticPulse?.(0.2 + 0.5 * k * fall);
-      }
-    }
-  }
-
-  // ------------------------------------------------------------ per-frame
   update(dt) {
-    const game = this.game;
-    const input = game.input;
-    const touch = input.isTouch && input.lastLookSource !== 'mouse';
+    const input = this.game.input;
     const sens = input.isTouch ? this.touchSensitivity : this.sensitivity;
-    // touch look acceleration: slow drags stay precise, fast flicks turn further
-    let accel = 1;
-    const lookMag = Math.hypot(input.look.x, input.look.y);
-    if (touch && dt > 0) accel = 1 + clamp((lookMag / dt - 450) / 1600, 0, 1) * 0.9;
-    this.yaw -= input.look.x * sens * accel;
-    this.pitch -= input.look.y * sens * accel * (this.invertY ? -1 : 1);
-    this.pitch = clamp(this.pitch, -1.35, 1.2);
+    this.yaw -= input.look.x * sens;
+    this.pitch -= input.look.y * sens;
+    this.pitch = THREE.MathUtils.clamp(this.pitch, -1.35, 1.2);
 
-    const hero = game.hero;
+    const hero = this.game.hero;
     if (!hero) {
       // attract mode: slow orbit over the city
-      this._hadHero = null;
       this.yaw += dt * 0.05;
       this.camera.position.set(Math.sin(this.yaw) * 220, 120, Math.cos(this.yaw) * 220);
       this.camera.lookAt(0, 20, 0);
+      this._snap = true;
       return;
+    }
+    if (hero !== this._hero) {
+      this._hero = hero;
+      this._snap = true;
     }
     const scale = hero.scale ?? 1;
 
-    // ---- hero velocity from actual motion (works for moveOverride / teleports)
-    const fresh = this._hadHero !== hero;
-    const jump = this._lastHeroPos.distanceTo(hero.position);
-    if (fresh || dt <= 0 || jump > Math.max(40, hero.velocity.length() * dt * 4 + 5)) {
-      this.heroVelocity.set(0, 0, 0);
-      this._lastHeroPos.copy(hero.position);
-      this._hadHero = hero;
-      this.target.copy(hero.position).setY(hero.position.y + this.height * scale);
-      this._lead.set(0, 0, 0);
-      if (fresh) this.currentDistance = this.distance * scale;
+    // measured velocity: zero when paused, blocked by a wall or in hit-stop (hero.velocity may not be)
+    const hv = this._heroVel;
+    if (dt > 0 && !this._snap) {
+      _mv.copy(hero.position).sub(this._prevHeroPos).divideScalar(dt);
+      if (_mv.lengthSq() > 300 * 300) _mv.setLength(300);
+      hv.lerp(_mv, 1 - Math.exp(-dt * 25));
+    } else hv.set(0, 0, 0);
+    this._prevHeroPos.copy(hero.position);
+
+    _tgt.copy(hero.position);
+    _tgt.y += this.height * scale;
+
+    // ---- look-ahead (movement direction, grows with speed, damped so turns ease in)
+    const hspeed = Math.hypot(hv.x, hv.z);
+    // full look-ahead when running away from the camera, less sideways, little when running toward it
+    const fwdDot = hspeed > 0.5 ? (-Math.sin(this.yaw) * hv.x - Math.cos(this.yaw) * hv.z) / hspeed : 0;
+    const laLen = this.lookAhead * Math.min(hspeed * 0.035, 2.6) * Math.sqrt(scale) * THREE.MathUtils.clamp(0.55 + 0.45 * fwdDot, 0.2, 1);
+    if (hspeed > 0.5) _la.set((hv.x / hspeed) * laLen, 0, (hv.z / hspeed) * laLen);
+    else _la.set(0, 0, 0);
+    if (hero.flying) _la.y = THREE.MathUtils.clamp(hv.y * 0.02, -1, 1) * this.lookAhead;
+
+    const far = this.target.distanceToSquared(_tgt) > 40 * 40 * scale * scale;
+    if (this._snap || far || !(dt > 0)) {
+      this.target.copy(_tgt);
+      this._vel.set(0, 0, 0);
+      this._ahead.set(0, 0, 0);
+      this._aheadVel.set(0, 0, 0);
+      this._snap = false;
     } else {
-      _v.copy(hero.position).sub(this._lastHeroPos).divideScalar(dt);
-      this.heroVelocity.lerp(_v, 1 - Math.exp(-dt * 18));
-      this._lastHeroPos.copy(hero.position);
-    }
-    const vel = this.heroVelocity;
-    const speed = vel.length();
-    const hv = Math.hypot(vel.x, vel.z);
-
-    // ---- big-hero low ground camera
-    const big = clamp((scale - 1.2) / 0.5, 0, 1);
-    const wantLow = hero.grounded && !hero.flying ? big : big * 0.3;
-    this._lowK += (wantLow - this._lowK) * (1 - Math.exp(-dt * 2.5));
-
-    // ---- target with feed-forward + look-ahead
-    _lead.set(vel.x, hero.flying ? vel.y * 0.5 : 0, vel.z).multiplyScalar(0.12);
-    const maxLead = 2.2 * scale;
-    if (_lead.length() > maxLead) _lead.setLength(maxLead);
-    this._lead.lerp(_lead, 1 - Math.exp(-dt * 3));
-    _tgt.copy(hero.position).add(this._lead);
-    _tgt.y += this.height * scale * (1 - 0.22 * this._lowK);
-    this.target.addScaledVector(vel, dt); // feed-forward: no steady-state trailing at any speed
-    const kh = 1 - Math.exp(-dt * 10);
-    const kv = 1 - Math.exp(-dt * (hero.grounded ? 9 : 14));
-    this.target.x += (_tgt.x - this.target.x) * kh;
-    this.target.z += (_tgt.z - this.target.z) * kh;
-    this.target.y += (_tgt.y - this.target.y) * kv;
-    const maxLag = 3 * scale;
-    _v.copy(this.target).sub(_tgt);
-    if (_v.length() > maxLag) this.target.copy(_tgt).addScaledVector(_v.normalize(), maxLag);
-
-    // ---- auto-recenter (touch only)
-    const abl = hero.powerSet?.abilities ?? [];
-    const attacking = input.down('a1') || input.down('a2') || hero.abilityState?.some((a, i) => a.active && !abl[i]?.hold);
-    const idle = performance.now() / 1000 - (input.lookTime ?? 0);
-    if (input.isTouch && this.autoRecenter && idle > RECENTER_DELAY && hv > 2 && !attacking && !hero.faceAim) {
-      const behind = Math.atan2(-vel.x, -vel.z);
-      const diff = wrap(behind - this.yaw);
-      if (Math.abs(diff) < 2.3) {
-        // don't flip round when running at the camera
-        const ramp = Math.min((idle - RECENTER_DELAY) / 0.8, 1);
-        const k = 1.4 * Math.min(hv / 8, 1) * ramp;
-        this.yaw += diff * (1 - Math.exp(-dt * k));
-        if (!hero.flying) this.pitch += (-0.15 - this.pitch) * (1 - Math.exp(-dt * k * 0.6));
+      for (const k of AXES) {
+        critStep(this._ahead[k], this._aheadVel[k], _la[k], 0, 3.5, dt, _r);
+        this._ahead[k] = _r[0];
+        this._aheadVel[k] = _r[1];
       }
+      _tgt.add(this._ahead);
+      // ---- critically damped follow with velocity feed-forward
+      const wH = this.followStiffness;
+      const wV = hero.flying ? wH : hero.grounded ? this.verticalStiffness : this.verticalStiffness * 1.4;
+      critStep(this.target.x, this._vel.x, _tgt.x, hv.x, wH, dt, _r);
+      this.target.x = _r[0];
+      this._vel.x = _r[1];
+      critStep(this.target.z, this._vel.z, _tgt.z, hv.z, wH, dt, _r);
+      this.target.z = _r[0];
+      this._vel.z = _r[1];
+      critStep(this.target.y, this._vel.y, _tgt.y, hero.grounded ? 0 : hv.y, wV, dt, _r);
+      this.target.y = _r[0];
+      this._vel.y = _r[1];
+      // never lose the hero: clamp lag
+      const maxH = 2.5 * scale + hspeed * 0.03;
+      const dx = this.target.x - _tgt.x;
+      const dz = this.target.z - _tgt.z;
+      const dh = Math.hypot(dx, dz);
+      if (dh > maxH) {
+        this.target.x = _tgt.x + (dx / dh) * maxH;
+        this.target.z = _tgt.z + (dz / dh) * maxH;
+      }
+      const maxV = 1.6 * scale;
+      if (this.target.y > _tgt.y + maxV) this.target.y = _tgt.y + maxV;
+      else if (this.target.y < _tgt.y - maxV) this.target.y = _tgt.y - maxV;
     }
 
-    // ---- aim assist (touch only, while attacking)
-    this._updateAssist(dt, hero, attacking && touch && this.aimAssist, lookMag);
-
-    // ---- speed pull-back & FOV
-    const wantPull = Math.min(speed * 0.022, 3.2);
-    this._speedPull += (wantPull - this._speedPull) * (1 - Math.exp(-dt * 2));
-    const wantFov = Math.min(speed * 0.09, 13);
-    this._speedFov += (wantFov - this._speedFov) * (1 - Math.exp(-dt * 3));
-
-    // ---- boom
-    const pitch = this.pitch + 0.1 * this._lowK; // low camera looks up at big heroes
-    _off.set(Math.sin(this.yaw) * Math.cos(pitch), -Math.sin(pitch), Math.cos(this.yaw) * Math.cos(pitch));
-    const want = (this.distance * (1 + 0.12 * this._lowK) + this._speedPull) * scale;
-    // keep camera out of walls
-    const hit = game.physics.raycast(this.target, _off, want + 0.5, G.STATIC);
-    const allowed = hit ? Math.max(hit.distance - 0.5, 1.2) : want;
-    this.currentDistance += (allowed - this.currentDistance) * (1 - Math.exp(-dt * (allowed < this.currentDistance ? 30 : 5)));
-    this.camera.position.copy(this.target).addScaledVector(_off, this.currentDistance);
-    // shoulder offset
-    _dir.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
-    this.camera.position.addScaledVector(_dir, 0.6 * scale);
-
-    // ---- impact punch spring
-    if (this._punchVel.lengthSq() > 1e-6 || this._punch.lengthSq() > 1e-6) {
-      const k = 160,
-        c = 2 * Math.sqrt(k) * 0.6;
-      const h = Math.min(dt, 1 / 30);
-      this._punchVel.addScaledVector(this._punch, -k * h).multiplyScalar(Math.max(0, 1 - c * h));
-      this._punch.addScaledVector(this._punchVel, h);
-      if (this._punch.length() > 1.4) this._punch.setLength(1.4);
-      this.camera.position.addScaledVector(this._punch, Math.sqrt(scale));
+    // ---- boom with collision push-in
+    _off.set(Math.sin(this.yaw) * Math.cos(this.pitch), -Math.sin(this.pitch), Math.cos(this.yaw) * Math.cos(this.pitch));
+    _dir.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw)); // shoulder (right) axis
+    const want = this.distance * scale;
+    const shoulder = 0.6 * scale;
+    // cast toward the real (shouldered) camera spot so the offset can't poke through walls
+    _want.copy(_off).multiplyScalar(want).addScaledVector(_dir, shoulder);
+    const castLen = _want.length() || 1;
+    _cast.copy(_want).divideScalar(castLen);
+    let allowed = want;
+    const phys = this.game.physics;
+    if (phys?.raycast) {
+      const hit = phys.raycast(this.target, _cast, castLen + 0.5, G.STATIC);
+      if (hit) allowed = Math.max(((hit.distance - 0.5) / castLen) * want, 1.2);
     }
+    // pull in fast (no clipping), ease back out slowly
+    const k = allowed < this.currentDistance ? 30 : 4;
+    this.currentDistance += (allowed - this.currentDistance) * (1 - Math.exp(-dt * k));
+    const f = want > 0 ? Math.min(1, this.currentDistance / want + 0.3) : 1;
+    const cam = this.camera;
+    cam.position.copy(this.target).addScaledVector(_off, this.currentDistance).addScaledVector(_dir, shoulder * f);
+    if (cam.position.y < 0.3) cam.position.y = 0.3;
+    cam.lookAt(this.target.x + _dir.x * shoulder, this.target.y, this.target.z + _dir.z * shoulder);
 
-    if (this.camera.position.y < 0.3) this.camera.position.y = 0.3;
-    this.camera.lookAt(this.target.x + _dir.x * 0.6 * scale, this.target.y, this.target.z + _dir.z * 0.6 * scale);
-
-    const fx = game.fx;
-    if (fx.shakeAmt > 0) {
+    // ---- shake: smooth multi-sine noise (reads fx.shakeAmt / shakeTime set by fx.shake)
+    const fx = this.game.fx;
+    if (fx && fx.shakeAmt > 0) {
       const a = fx.shakeAmt * Math.min(fx.shakeTime * 3, 1);
-      this.camera.position.x += (Math.random() - 0.5) * a;
-      this.camera.position.y += (Math.random() - 0.5) * a;
-      this.camera.position.z += (Math.random() - 0.5) * a;
-    }
-    if (this._microT > 0) {
-      this._microT -= dt;
-      const a = this._micro * Math.min(this._microT / 0.08, 1) * 0.006;
-      this.camera.rotateX((Math.random() - 0.5) * a);
-      this.camera.rotateY((Math.random() - 0.5) * a);
-      this.camera.rotateZ((Math.random() - 0.5) * a * 0.6);
-      if (this._microT <= 0) this._micro = 0;
+      const t = (this._shakeT += dt * 38);
+      cam.position.x += (Math.sin(t) + Math.sin(t * 2.31 + 1.3) * 0.5) * a * 0.33;
+      cam.position.y += (Math.sin(t * 1.17 + 2.1) + Math.sin(t * 2.73 + 0.4) * 0.5) * a * 0.33;
+      cam.position.z += (Math.sin(t * 0.93 + 4.2) + Math.sin(t * 2.05 + 2.9) * 0.5) * a * 0.33;
+      cam.rotateZ(Math.sin(t * 0.77 + 0.6) * Math.min(a, 2) * 0.012); // a touch of roll sells big hits
     }
 
-    const fov = Math.min(this.baseFov + this._speedFov + this.fovKick, 110);
-    if (Math.abs(this.camera.fov - fov) > 0.05) {
-      this.camera.fov += (fov - this.camera.fov) * (1 - Math.exp(-dt * 6));
-      this.camera.updateProjectionMatrix();
+    // ---- FOV: power kicks + automatic speed widening (speedster, flight)
+    const speed = hv.length() / Math.sqrt(scale);
+    const auto = this.speedFov * THREE.MathUtils.clamp((speed - 14) / 70, 0, 1) * (hero.flying ? 14 : 12);
+    this._autoFov += (auto - this._autoFov) * (1 - Math.exp(-dt * 3));
+    const fov = this.baseFov + Math.min(this.fovKick + this._autoFov, 32);
+    if (Math.abs(cam.fov - fov) > 0.05) {
+      cam.fov += (fov - cam.fov) * (1 - Math.exp(-dt * 6));
+      cam.updateProjectionMatrix();
     }
     this.fovKick *= Math.exp(-dt * 2);
-  }
-
-  _updateAssist(dt, hero, on, lookMag) {
-    if (!on) {
-      this._assist = null;
-      return;
-    }
-    const cam = this.camera.position;
-    this._assistT -= dt;
-    if (this._assistT <= 0) {
-      this._assistT = 0.1;
-      this._assist = null;
-      const list = this.game.npcs?.findTargets?.(hero.position, 70 * Math.max(1, hero.scale ?? 1));
-      let best = ASSIST_CONE;
-      for (const t of list ?? []) {
-        const p = t?.position;
-        if (!p || t.alive === false) continue;
-        const dyaw = Math.abs(wrap(Math.atan2(-(p.x - cam.x), -(p.z - cam.z)) - this.yaw));
-        if (dyaw < best) {
-          best = dyaw;
-          this._assist = t;
-        }
-      }
-    }
-    const t = this._assist;
-    if (!t?.position || lookMag > 14) return; // a strong manual swipe always wins
-    const p = t.position;
-    const dyaw = wrap(Math.atan2(-(p.x - cam.x), -(p.z - cam.z)) - this.yaw);
-    if (Math.abs(dyaw) > ASSIST_CONE * 1.3) return;
-    const step = clamp(dyaw * 4 * dt, -ASSIST_RATE * dt, ASSIST_RATE * dt);
-    this.yaw += step;
-    // gentle vertical help toward chest height
-    const dx = p.x - cam.x,
-      dz = p.z - cam.z;
-    const wantPitch = Math.atan2(p.y + 1.1 - cam.y, Math.hypot(dx, dz));
-    const dp = clamp(wantPitch - this.pitch, -0.2, 0.2);
-    this.pitch += clamp(dp * 1.5 * dt, -0.4 * dt, 0.4 * dt);
   }
 
   aimDirection(out = new THREE.Vector3()) {
@@ -295,7 +219,7 @@ export class CameraRig {
   /** World point under crosshair (or far point). */
   aimPoint(maxDist = 300, out = new THREE.Vector3()) {
     const o = this.camera.position;
-    const d = this.aimDirection(_dir.clone());
+    const d = this.aimDirection(new THREE.Vector3());
     const hit = this.game.physics.raycast(o, d, maxDist, ~(G.HERO | G.SENSOR) & 0xffff, this.game.hero?.body);
     if (hit) return out.copy(hit.point);
     return out.copy(o).addScaledVector(d, maxDist);

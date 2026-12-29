@@ -16,7 +16,8 @@ import { SelectScreen, PauseMenu, DeathScreen } from './screens.js';
  *   ui.toast(text, { big?, color?, duration? ms })                   transient message; big = comic "KABOOM" style
  *   ui.haptic(ms | pattern)           navigator.vibrate if enabled in settings
  *   ui.openSelect() / ui.closeSelect()
- *   ui.settings                       { quality, sensitivity, invertY, volume, musicVolume, aimAssist, haptics, showFps, lastHero }
+ *   ui.revealTitle()                  play the title-screen entrance (main.js calls it after the splash fades)
+ *   ui.settings                       { quality, sensitivity, invertY, volume, haptics, showFps, lastHero }
  *   ui.isTouch                        touch controls are shown
  *
  * DOM hooks used by tests: cards have [data-hero], the select screen has [data-hide-on-start],
@@ -52,7 +53,10 @@ export class UI {
     this.death = new DeathScreen(this);
     this.root.appendChild(this.death.root);
 
-    // invert-Y (touch + mouse) is applied by the camera rig via rig.invertY (see applySettings)
+    // invert-Y applies to touch and mouse: wrap the input setter once
+    const input = g.input;
+    const addLook = input.addLook.bind(input);
+    input.addLook = (dx, dy) => addLook(dx, this.settings.invertY ? -dy : dy);
     this._baseSens = { touch: g.cameraRig?.touchSensitivity ?? 0.006, mouse: g.cameraRig?.sensitivity ?? 0.0035 };
     this.applySettings();
 
@@ -74,6 +78,17 @@ export class UI {
     screen.orientation?.addEventListener?.('change', () => setTimeout(() => this._measure(), 250));
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && this.game.hero?.alive && !this.game.paused) this.openPause();
+    });
+    // phone turned upright mid-game: the rotate prompt covers the screen, so pause underneath it
+    try {
+      matchMedia('(orientation: portrait)').addEventListener?.('change', (e) => {
+        if (e.matches && this.isTouch && this.game.hero?.alive && !this.game.paused) this.openPause();
+      });
+    } catch {
+      /* old browsers */
+    }
+    g.events.on('quality:changed', () => {
+      if (!this.pause.root.classList.contains('hs-hidden')) this.pause._syncQuality?.();
     });
     this._mobileGuards();
     this._registerSW();
@@ -114,6 +129,10 @@ export class UI {
     document.exitPointerLock?.();
   }
 
+  revealTitle() {
+    if (!this.select.root.classList.contains('hs-hidden')) this.select.reveal?.();
+  }
+
   closeSelect() {
     if (!this.game.hero) return;
     this.select.show(false);
@@ -152,10 +171,10 @@ export class UI {
   respawn() {
     const g = this.game;
     const id = g.hero?.powerSet.constructor.id ?? this.settings.lastHero;
+    // respawn at the city spawn point rather than where we fell (selectHero keeps the old hero's position)
+    if (g.hero && g.world?.spawnPoint) g.hero.position.copy(g.world.spawnPoint);
     this.death.show(false);
-    // fresh hero at the city spawn point (not where we fell)
-    const hero = g.selectHero(id, { atSpawn: true });
-    if (hero?.teleport && g.world?.spawnPoint) hero.teleport(g.world.spawnPoint);
+    g.selectHero(id);
   }
 
   // ------------------------------------------------------------ public helpers
@@ -187,12 +206,7 @@ export class UI {
       rig.touchSensitivity = this._baseSens.touch * s.sensitivity;
       rig.sensitivity = this._baseSens.mouse * s.sensitivity;
     }
-    if (rig) {
-      rig.invertY = !!s.invertY;
-      rig.aimAssist = s.aimAssist !== false;
-    }
     this.game.audio?.setVolume?.(s.volume);
-    this.game.audio?.setMusicVolume?.(s.musicVolume ?? 0.6);
   }
   save() {
     saveSettings(this.settings);
@@ -250,21 +264,9 @@ export class UI {
   }
 
   _registerSW() {
-    // Optional: offline play when hosted normally. Sandboxed iframes (e.g. artifact hosts) refuse SWs — the game
-    // never depends on it, so every failure is swallowed.
-    try {
-      if (!import.meta.env.PROD || !('serviceWorker' in navigator) || location.protocol === 'file:' || window.top !== window) return;
-      const reg = () => {
-        try {
-          navigator.serviceWorker.register('./sw.js').catch(() => {});
-        } catch {
-          /* refused */
-        }
-      };
-      if (document.readyState === 'complete') reg();
-      else addEventListener('load', reg, { once: true });
-    } catch {
-      /* cross-origin top access or SW access denied */
-    }
+    if (!import.meta.env.PROD || !('serviceWorker' in navigator) || location.protocol === 'file:') return;
+    const reg = () => navigator.serviceWorker.register('./sw.js').catch(() => {});
+    if (document.readyState === 'complete') reg();
+    else addEventListener('load', reg, { once: true });
   }
 }

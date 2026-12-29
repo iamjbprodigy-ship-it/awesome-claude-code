@@ -397,7 +397,7 @@ export class Titan extends PowerSet {
     // light things fly very fast, a 1.5 t car ~60 m/s, bigger slabs slower
     const speed = THREE.MathUtils.clamp(60 * Math.sqrt(1500 / mass), 18, 100) * (1 + 0.3 * this.rage01);
     const target = this.rig.aimPoint(500, new THREE.Vector3());
-    const from = h.body ? new THREE.Vector3().copy(h.body.translation()) : hero.chest(new THREE.Vector3()).setY(hero.position.y + 3.5);
+    const from = h.body?.isValid?.() ? new THREE.Vector3().copy(h.body.translation()) : hero.chest(new THREE.Vector3()).setY(hero.position.y + 3.5);
     const dir = target.sub(from).normalize();
     // gravity compensation for long throws
     const dist = Math.min(this.rig.camera.position.distanceTo(target), 300);
@@ -606,9 +606,12 @@ export class Titan extends PowerSet {
   updateLeap(dt) {
     const hero = this.hero;
     const input = this.game.input;
-    if (!this.leap && !this.cata && hero.grounded && !hero.moveOverride && input.pressed('jump')) {
+    // buffered press (~120 ms early still counts) + coyote time after walking off a ledge
+    if (!this.leap && !this.cata && hero.canJump && !hero.moveOverride && input.buffered('jump')) {
+      input.consume('jump');
       this.leap = { phase: 'charge', t: 0 };
       hero.moveOverride = (d) => this.leapMove(d);
+      if (!hero.grounded) this.launchLeap(); // coyote: no time to crouch mid-air, just hop
     }
     if (this.leap?.phase === 'charge') {
       const l = this.leap;
@@ -642,6 +645,7 @@ export class Titan extends PowerSet {
       this.leap = null;
       hero.moveOverride = null;
       hero.grounded = false;
+      hero._groundGrace = 0;
       this.game.events.emit('hero:jump', {});
       return;
     }
@@ -654,6 +658,7 @@ export class Titan extends PowerSet {
     const v = Math.min(Math.sqrt((range * g) / Math.max(Math.sin(2 * theta), 0.2)), 110);
     hero.velocity.set(f.x * Math.cos(theta) * v, Math.sin(theta) * v, f.z * Math.cos(theta) * v);
     hero.grounded = false;
+    hero._groundGrace = 0;
     this.leap = { phase: 'air', t: 0, g, maxV: v };
     hero.facing = Math.atan2(f.x, f.z);
     const p = hero.position.clone();

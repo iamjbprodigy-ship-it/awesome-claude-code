@@ -1,494 +1,531 @@
 import * as THREE from 'three';
-import { FullScreenQuad } from 'three/examples/jsm/postprocessing/Pass.js';
-import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
-import { Bloom } from './Bloom.js';
-import { AutoExposure } from './AutoExposure.js';
-import { FS_VERT, COMPOSITE_FRAG, FXAA_LITE_FRAG } from './shaders.js';
+import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+import { FXAAPass } from 'three/examples/jsm/postprocessing/FXAAPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 
 /**
- * Lean HDR render pipeline (Rendering agent).
- *
- *   scene -> HalfFloat sceneRT (+DepthTexture)  [linear HDR; three skips renderer tone mapping on RTs]
- *        -> [soft layer pass, if depthTexture was requested]
- *        -> auto exposure (GPU, every N frames)  -> [GTAO half-res, high only]
- *        -> mip-chain bloom (exposure-aware, saturation-aware threshold)
- *        -> composite: exposure, bloom, AO, radial/motion blur, CA, white balance, ACES|AgX tonemap,
- *           grade (contrast, lift/gamma/gain, saturation, split tone), vignette, flash, grain+dither, sRGB
- *        -> RGBA8 ldrRT -> FXAA (low) | SMAA (medium/high) -> screen
- * Tone mapping + sRGB encode happen exactly once, in the composite shader (renderer.toneMapping is
- * ignored by our post materials and never applies to render targets).
- *
+ * Filmic render pipeline.
  * Contract:
- *   new RenderPipeline(game); pipeline.init()      (after world is built)
- *   pipeline.render(dt)  ·  pipeline.resize(w, h)  ·  pipeline.setQuality('low'|'medium'|'high')
- *   pipeline.hitFlash(intensity, color?)            brief white/orange screen flash (0..1+)
- *   pipeline.chromaticPulse(amount)                 lens chromatic aberration pulse (0..1)
- *   pipeline.grade                                  live-tweakable look (see DEFAULT_GRADE); setGrade(partial)
- *   pipeline.resolutionScale / .dynamicResolution   dynamic resolution (scale of the quality's pixel ratio)
- *   pipeline.stats                                  { ms, fps, scale, width, height, quality, aa, ao, bloomLevels }
- *   pipeline.depthTexture                           scene depth (copy) for soft particles; see SOFT_LAYER
- *   pipeline.SOFT_LAYER (=3)                        objects ONLY on this layer render after the depth copy,
- *                                                   so their shaders may sample pipeline.depthTexture
- *   pipeline.enabled = false                        bypass (plain renderer.render) for A/B or fallback
- *   pipeline.warmup()                               compile scene shaders now (also auto on hero:spawned)
+ *   new RenderPipeline(game); pipeline.init()   (after world is built)
+ *   pipeline.render(dt)                           replaces renderer.render(scene, camera)
+ *   pipeline.resize(w, h)
+ *   pipeline.setQuality('low'|'medium'|'high')
+ *   pipeline.hitFlash(intensity, color?)          color: 'white' (default) | 'red' | hex | THREE.Color
+ *   pipeline.chromaticPulse(amount)               0..1, decays on its own
+ *
+ * low    : no composer, plain renderer.render with ACES (no grade pass to restore AgX contrast).
+ * medium : HDR (half float) -> bloom -> AgX output -> FXAA -> grade (vignette, grain, CA, flash).
+ * high   : HDR -> half-res GTAO -> sun shafts -> bloom -> AgX output -> SMAA -> grade.
+ * HDR effects (AO, shafts, bloom) run before tone mapping; display-space effects (AA, grade,
+ * grain) after it. Any init/render failure falls back to renderer.render.
+ * Dynamic resolution scales the composer pixel ratio (the renderer pixel ratio on low).
+ * Automatic game feel: 'damage' / 'building:collapsed' -> chromatic pulse, 'hero:damaged' -> red flash.
  */
 
-export const DEFAULT_GRADE = {
-  toneMapper: 'aces', // 'aces' | 'agx'
-  exposure: 0, // EV bias on top of auto exposure
-  autoExposure: true,
-  exposureKey: 0.16, // target average scene luminance (after exposure)
-  minEV: -2.5,
-  maxEV: 1.5,
-  manualEV: 0.7, // used when autoExposure=false
-  adaptSpeedUp: 1.1, // getting brighter (entering shade) — slower
-  adaptSpeedDown: 2.4, // getting darker (into bright light) — faster
-  bloomStrength: 0.55,
-  bloomThreshold: 1.05,
-  bloomKnee: 0.55,
-  bloomGrey: 0.42, // how much grey/white surfaces count toward the threshold (1 = plain max-channel)
-  saturation: 1.12,
-  contrast: 1.07,
-  temperature: 0.06, // -1 cool .. +1 warm
-  tint: 0, // -1 magenta .. +1 green
-  lift: [0.0, 0.004, 0.014],
-  gamma: [1.0, 1.0, 1.0],
-  gain: [1.02, 1.0, 0.975],
-  shadowTint: [-0.014, 0.0, 0.022], // cool shadows
-  highlightTint: [0.022, 0.008, -0.016], // warm highlights
-  vignette: 0.3,
-  grain: null, // null = tier default
-  chromaticAberration: 0, // base CA (pulses add on top)
-  aoStrength: 0.85,
+const LUMA = /* glsl */ 'vec3(0.2126, 0.7152, 0.0722)';
+
+const FS_VERT = /* glsl */ `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+/** Display-space grade: CA, lift/gamma/gain, saturation, split tone, vignette, hit flash, grain. */
+const GradeShader = {
+  name: 'HeroGradeShader',
+  uniforms: {
+    tDiffuse: { value: null },
+    uLift: { value: new THREE.Vector3() },
+    uGammaExp: { value: new THREE.Vector3(1, 1, 1) },
+    uGain: { value: new THREE.Vector3(1, 1, 1) },
+    uSat: { value: 1 },
+    uShadowTint: { value: new THREE.Vector3() },
+    uHighTint: { value: new THREE.Vector3() },
+    uVignette: { value: 0.3 },
+    uGrain: { value: 0 },
+    uSeed: { value: 0 },
+    uCA: { value: 0 },
+    uFlashColor: { value: new THREE.Vector3(1, 1, 1) },
+    uFlash: { value: 0 },
+    uFlashEdge: { value: 0 },
+  },
+  vertexShader: FS_VERT,
+  fragmentShader: /* glsl */ `
+uniform sampler2D tDiffuse;
+uniform vec3 uLift;
+uniform vec3 uGammaExp;
+uniform vec3 uGain;
+uniform float uSat;
+uniform vec3 uShadowTint;
+uniform vec3 uHighTint;
+uniform float uVignette;
+uniform float uGrain;
+uniform float uSeed;
+uniform float uCA;
+uniform vec3 uFlashColor;
+uniform float uFlash;
+uniform float uFlashEdge;
+varying vec2 vUv;
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+  vec2 d = vUv - 0.5;
+  vec3 col;
+  if (uCA > 0.0001) {
+    vec2 off = d * uCA;
+    col.r = texture2D(tDiffuse, vUv + off).r;
+    col.g = texture2D(tDiffuse, vUv).g;
+    col.b = texture2D(tDiffuse, vUv - off).b;
+  } else {
+    col = texture2D(tDiffuse, vUv).rgb;
+  }
+  col = clamp(col, 0.0, 1.0);
+
+  // lift / gamma / gain (display space)
+  col = uGain * (col + uLift * (1.0 - col));
+  col = pow(max(col, vec3(0.0)), uGammaExp);
+
+  float luma = dot(col, ${LUMA});
+  col = mix(vec3(luma), col, uSat);
+  // split tone: cool shadows / warm highlights (blended day -> night on the CPU)
+  col += mix(uShadowTint, uHighTint, smoothstep(0.1, 0.8, luma));
+
+  // vignette (r = 1 at the corners)
+  float r = length(d) * 1.41421;
+  float edge = smoothstep(0.35, 1.05, r);
+  col *= 1.0 - uVignette * edge;
+
+  // hit flash: white = whole frame, red = mostly at the edges
+  float fw = clamp(uFlash * mix(1.0, edge * 1.6, uFlashEdge), 0.0, 1.0);
+  col = mix(col, uFlashColor, fw);
+
+  // film grain, strongest in the mids
+  if (uGrain > 0.0) {
+    float n = hash12(gl_FragCoord.xy + vec2(uSeed * 37.0, uSeed * 17.0)) - 0.5;
+    col += n * uGrain * (0.6 + 0.4 * (1.0 - abs(luma * 2.0 - 1.0)));
+  }
+  gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`,
 };
 
-const TIERS = {
-  low: { bloomLevels: 5, aa: 'fxaa', ao: false, blurSamples: 4, motionBlur: false, grain: 0, aeEvery: 4, prCap: 1 },
-  medium: { bloomLevels: 6, aa: 'smaa', ao: false, blurSamples: 6, motionBlur: true, grain: 0.028, aeEvery: 2, prCap: 1.5 },
-  high: { bloomLevels: 7, aa: 'smaa', ao: true, blurSamples: 8, motionBlur: true, grain: 0.034, aeEvery: 2, prCap: 2 },
+/** Cheap screen-space god rays toward the sun, sourced only from bright pixels near the sun. */
+const ShaftsShader = {
+  name: 'HeroSunShaftsShader',
+  defines: { SAMPLES: 28 },
+  uniforms: {
+    tDiffuse: { value: null },
+    uSun: { value: new THREE.Vector2(0.5, 0.5) },
+    uStrength: { value: 0 },
+    uAspect: { value: 1 },
+    uThreshold: { value: 0.9 },
+    uTint: { value: new THREE.Vector3(1, 0.95, 0.85) },
+  },
+  vertexShader: FS_VERT,
+  fragmentShader: /* glsl */ `
+uniform sampler2D tDiffuse;
+uniform vec2 uSun;
+uniform float uStrength;
+uniform float uAspect;
+uniform float uThreshold;
+uniform vec3 uTint;
+varying vec2 vUv;
+
+void main() {
+  vec4 base = texture2D(tDiffuse, vUv);
+  vec2 toSun = uSun - vUv;
+  vec2 asp = vec2(uAspect, 1.0);
+  float distP = length(toSun * asp);
+  if (uStrength <= 0.0 || distP > 1.3) {
+    gl_FragColor = base;
+    return;
+  }
+  vec2 stepUv = toSun / float(SAMPLES);
+  vec2 uv = vUv;
+  vec3 acc = vec3(0.0);
+  float w = 1.0;
+  for (int i = 0; i < SAMPLES; i++) {
+    uv += stepUv;
+    vec3 s = min(texture2D(tDiffuse, uv).rgb, vec3(8.0));
+    float l = dot(s, ${LUMA});
+    float src = 1.0 - smoothstep(0.0, 0.3, length((uv - uSun) * asp));
+    acc += s * (smoothstep(uThreshold, uThreshold + 1.0, l) * src * w);
+    w *= 0.965;
+  }
+  acc *= uStrength / float(SAMPLES);
+  acc *= 1.0 - smoothstep(0.15, 1.3, distP);
+  gl_FragColor = vec4(base.rgb + acc * uTint, base.a);
+}`,
 };
 
-const SOFT_LAYER = 3;
-const _v = new THREE.Vector3();
-const _v2 = new THREE.Vector3();
-const _fwd = new THREE.Vector3();
-const _white = new THREE.Color(1, 1, 1);
-const _orange = new THREE.Color(1.0, 0.55, 0.2);
+// grade presets (display space)
+const DAY_SHADOW = new THREE.Vector3(-0.006, 0.0, 0.012);
+const DAY_HIGH = new THREE.Vector3(0.012, 0.005, -0.01);
+const NIGHT_SHADOW = new THREE.Vector3(-0.008, 0.002, 0.022);
+const NIGHT_HIGH = new THREE.Vector3(0.016, 0.007, -0.012);
+const RED = new THREE.Color(1.0, 0.08, 0.04);
+const WHITE = new THREE.Color(1, 1, 1);
+
+const AGX_EXPOSURE = 1.05;
+const SCALE_STEPS = [1, 0.85, 0.72, 0.6];
 
 export class RenderPipeline {
   constructor(game) {
     this.game = game;
-    this.SOFT_LAYER = SOFT_LAYER;
-    this.enabled = true;
+    this.quality = 'medium';
+    this.composer = null;
     this.failed = false;
-    this.grade = structuredClone(DEFAULT_GRADE);
+    this.initError = null;
+    this.passes = {};
+    this.ca = 0;
+    this.flash = 0;
+    this.flashEdge = 0;
+    this.flashColor = new THREE.Color(1, 1, 1);
+    this._seed = 0;
+    this._unsub = [];
+    // dynamic resolution
     this.dynamicResolution = true;
-    this.autoImpactFx = true; // big 'damage' events near the camera pulse CA automatically
-    this.stats = { ms: 16.7, fps: 60, scale: 1, width: 0, height: 0, quality: game.quality, aa: '', ao: false, bloomLevels: 0 };
-    this._scale = 1;
-    this._ca = 0;
-    this._flash = 0;
-    this._flashColor = new THREE.Color(1, 1, 1);
-    this._time = 0;
-    this._aeAcc = 0;
-    this._frame = 0;
+    this.basePixelRatio = 1;
+    this.scaleIndex = 0;
+    this.frameMs = 16.7;
     this._lastNow = 0;
-    this._ftAvg = 16.7;
-    this._lastScaleChange = 0;
-    this._lastUpscale = -100;
-    this._upBlockUntil = 0;
-    this._wantDepth = false;
-    this._prevCamPos = new THREE.Vector3();
-    this._camVel = new THREE.Vector3();
-    this._blurCenter = new THREE.Vector2(0.5, 0.5);
+    this._cooldown = 2;
+    this._steadyT = 0;
+    this._raiseWait = 3;
+    this._justRaised = false;
+    // scratch
+    this._v = new THREE.Vector3();
+    this._fwd = new THREE.Vector3();
+    this._size = new THREE.Vector2();
   }
 
   init() {
-    const r = this.game.renderer;
-    const gl = r.getContext();
-    const isWebGL2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
-    const halfOK = r.extensions.has('EXT_color_buffer_half_float') || r.extensions.has('EXT_color_buffer_float');
-    if (!isWebGL2 || !halfOK) {
-      this.failed = true; // plain forward rendering with the renderer's own ACES
-      console.warn('[RenderPipeline] HDR targets unsupported; using direct rendering');
-      return;
-    }
+    const g = this.game;
+    const r = g.renderer;
+    this.basePixelRatio = r.getPixelRatio();
+    // count draw calls over every pass of a frame (reset once per frame in render())
     r.info.autoReset = false;
-    this.sceneRT = new THREE.WebGLRenderTarget(1, 1, {
-      type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false,
-      depthBuffer: true, depthTexture: new THREE.DepthTexture(1, 1, THREE.UnsignedIntType),
-    });
-    this.ldrRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.UnsignedByteType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: false, generateMipmaps: false });
-    this.ae = new AutoExposure();
-    this.bloom = new Bloom(5);
-    this.composite = new THREE.ShaderMaterial({
-      vertexShader: FS_VERT, fragmentShader: COMPOSITE_FRAG, depthTest: false, depthWrite: false, toneMapped: false,
-      defines: { BLUR_SAMPLES: 4, TONEMAP: 0 },
-      uniforms: {
-        tScene: { value: this.sceneRT.texture }, tBloom: { value: null }, tAdapt: { value: null }, tAO: { value: null },
-        uAOStrength: { value: 0 }, uRes: { value: new THREE.Vector2(1, 1) }, uEVBias: { value: 0 }, uBloomStrength: { value: 0.5 },
-        uWB: { value: new THREE.Vector3(1, 1, 1) }, uContrast: { value: 1 }, uSat: { value: 1 },
-        uLift: { value: new THREE.Vector3() }, uGamma: { value: new THREE.Vector3(1, 1, 1) }, uGain: { value: new THREE.Vector3(1, 1, 1) },
-        uShadowTint: { value: new THREE.Vector3() }, uHighTint: { value: new THREE.Vector3() },
-        uVignette: { value: 0 }, uGrain: { value: 0 }, uTime: { value: 0 }, uCA: { value: 0 }, uBlur: { value: 0 },
-        uBlurCenter: { value: new THREE.Vector2(0.5, 0.5) }, uFlash: { value: new THREE.Vector4() },
-      },
-    });
-    this.fxaa = new THREE.ShaderMaterial({
-      vertexShader: FS_VERT, fragmentShader: FXAA_LITE_FRAG, depthTest: false, depthWrite: false, toneMapped: false,
-      uniforms: { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } },
-    });
-    this.quad = new FullScreenQuad(this.composite);
 
-    this.basePR = r.getPixelRatio();
-    this.setQuality(this.game.quality);
-    this.game.events?.on?.('hero:spawned', () => { this._warmPending = true; });
-    this.game.events?.on?.('damage', (e) => this._onDamage(e));
-    this.game.camera.getWorldPosition(this._prevCamPos);
-
-    // Shader warm-up: scene materials (compiled for render-target output) + every post pass via one frame.
-    try {
-      this.warmup();
-      this._render(1 / 60);
-    } catch (e) {
-      this._fail(e);
+    const ev = g.events;
+    if (ev?.on) {
+      this._unsub.push(ev.on('damage', (d) => this._onDamage(d)));
+      this._unsub.push(ev.on('building:collapsed', (d) => this._onCollapse(d)));
+      this._unsub.push(ev.on('hero:damaged', (d) => this._onHeroDamaged(d)));
     }
+    this.setQuality(g.quality);
   }
 
-  // ------------------------------------------------------------------------------------------
-  // public API
-  // ------------------------------------------------------------------------------------------
+  /** Created on first use so the low path never allocates post-processing objects. */
+  _ensureComposer() {
+    if (this.composer || this._composerTried) return this.composer;
+    this._composerTried = true;
+    const g = this.game;
+    const r = g.renderer;
+    try {
+      const ext = r.extensions;
+      const floatOK = !ext?.has || ext.has('EXT_color_buffer_float') || ext.has('EXT_color_buffer_half_float');
+      if (!floatOK) throw new Error('no float render targets');
+      const size = r.getSize(this._size);
+      const rt = new THREE.WebGLRenderTarget(size.x * this.basePixelRatio, size.y * this.basePixelRatio, { type: THREE.HalfFloatType });
+      rt.texture.name = 'HeroPipeline.rt';
+      this.composer = new EffectComposer(r, rt);
+      const P = this.passes;
+      P.render = new RenderPass(g.scene, g.camera);
+      P.bloom = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.55, 0.45, 1.1);
+      P.bloom.highPassUniforms.smoothWidth.value = 0.5;
+      P.output = new OutputPass();
+      P.fxaa = new FXAAPass();
+      P.grade = new ShaderPass(GradeShader);
+    } catch (e) {
+      console.warn('[RenderPipeline] post-processing unavailable, using plain render:', e?.message ?? e);
+      this.composer = null;
+      this.initError = e;
+    }
 
-  setGrade(partial) { Object.assign(this.grade, partial); return this.grade; }
-
-  hitFlash(intensity = 1, color) {
-    const i = THREE.MathUtils.clamp(intensity, 0, 1.5);
-    if (i <= this._flash) return;
-    this._flash = i;
-    if (color !== undefined) this._flashColor.set(color);
-    else this._flashColor.copy(_white).lerp(_orange, THREE.MathUtils.clamp(i, 0, 1) * 0.7);
+    return this.composer;
   }
 
-  chromaticPulse(amount = 1) { this._ca = Math.max(this._ca, THREE.MathUtils.clamp(amount, 0, 1.5)); }
-
-  get resolutionScale() { return this._scale; }
-  set resolutionScale(s) { this._applyScale(s); }
-
-  /** Depth of the opaque+transparent scene (copied before the SOFT_LAYER pass). Requesting it enables the copy. */
-  get depthTexture() {
-    if (!this.depthRT) return null;
-    this._wantDepth = true;
-    return this.depthRT.depthTexture;
-  }
-
-  warmup() {
-    const r = this.game.renderer;
-    if (!this.sceneRT) { r.compile(this.game.scene, this.game.camera); return; }
-    const prev = r.getRenderTarget();
-    r.setRenderTarget(this.sceneRT);
-    r.compile(this.game.scene, this.game.camera);
-    r.setRenderTarget(prev);
-  }
+  // ---------------------------------------------------------------------------
 
   setQuality(q) {
-    if (!TIERS[q]) q = 'medium';
+    q = q === 'low' || q === 'high' ? q : 'medium';
     this.quality = q;
-    this.tier = TIERS[q];
-    if (!this.sceneRT) return;
-    const t = this.tier;
-    this.basePR = Math.min(window.devicePixelRatio || 1, t.prCap);
-    if (this.bloom.levels !== t.bloomLevels) this.bloom.setLevels(t.bloomLevels);
-    this.composite.defines.BLUR_SAMPLES = t.blurSamples;
-    this.composite.needsUpdate = true;
-    // AA
-    this.aa = t.aa;
-    if (this.aa === 'smaa' && !this.smaa && !this._smaaBroken) {
-      this.smaa = new SMAAPass();
-      this.smaa.renderToScreen = true;
-      const img = this.smaa._areaTexture?.image;
-      if (img) img.addEventListener?.('error', () => { this._smaaBroken = true; });
-    }
-    if (this._smaaBroken) this.aa = 'fxaa';
-    // AO
-    if (t.ao && !this.gtao) {
-      this.gtao = new GTAOPass(this.game.scene, this.game.camera, 2, 2, { depthTexture: this.sceneRT.depthTexture });
-      this.gtao.output = GTAOPass.OUTPUT.Off;
-      this.gtao.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.5, thickness: 2, scale: 1.1, samples: 8, distanceFallOff: 1, screenSpaceRadius: false });
-      this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 8 });
-    }
-    this._aoOn = !!(t.ao && this.gtao);
-    if (this.composite.defines.USE_AO !== undefined !== this._aoOn) {
-      if (this._aoOn) this.composite.defines.USE_AO = ''; else delete this.composite.defines.USE_AO;
-      this.composite.needsUpdate = true;
-    }
-    this._applyScale(this._scale, true);
-  }
+    const r = this.game.renderer;
+    // restore the renderer pixel ratio (the low path may have scaled it)
+    if (r.getPixelRatio() !== this.basePixelRatio) r.setPixelRatio(this.basePixelRatio);
+    this.scaleIndex = 0;
+    this._cooldown = 2;
 
-  resize() { this._resizeTargets(); }
-
-  render(dt) {
-    if (!this.enabled || this.failed) {
-      this.game.renderer.info.reset();
-      this.game.renderer.render(this.game.scene, this.game.camera);
-      this._measure(dt, false);
+    if (q === 'low' || this.failed || !this._ensureComposer()) {
+      this._usePlain();
       return;
     }
     try {
-      this._render(dt);
+      this._buildPasses(q);
+      r.toneMapping = THREE.AgXToneMapping;
+      r.toneMappingExposure = AGX_EXPOSURE;
+      this.composer.setPixelRatio(this.basePixelRatio);
     } catch (e) {
       this._fail(e);
-      this.game.renderer.render(this.game.scene, this.game.camera);
     }
+  }
+
+  _usePlain() {
+    const r = this.game.renderer;
+    r.toneMapping = THREE.ACESFilmicToneMapping;
+    r.toneMappingExposure = 1;
+  }
+
+  _buildPasses(q) {
+    const P = this.passes;
+    const c = this.composer;
+    if (q === 'high') {
+      if (!P.gtao) P.gtao = this._makeGTAO();
+      if (!P.shafts) P.shafts = new ShaderPass(ShaftsShader);
+      if (!P.smaa) P.smaa = new SMAAPass();
+    }
+    c.passes.length = 0;
+    const list = q === 'high'
+      ? [P.render, P.gtao, P.shafts, P.bloom, P.output, P.smaa, P.grade]
+      : [P.render, P.bloom, P.output, P.fxaa, P.grade];
+    for (const p of list) c.addPass(p);
+    P.bloom.strength = q === 'high' ? 0.65 : 0.55;
+    P.bloom.radius = q === 'high' ? 0.5 : 0.4;
+    const U = P.grade.uniforms;
+    U.uGrain.value = q === 'high' ? 0.045 : 0.03;
+    U.uVignette.value = q === 'high' ? 0.32 : 0.28;
+  }
+
+  _makeGTAO() {
+    const g = this.game;
+    const size = g.renderer.getSize(this._size);
+    const gtao = new GTAOPass(g.scene, g.camera, size.x, size.y);
+    gtao.updateGtaoMaterial({ radius: 1.6, distanceExponent: 1.5, thickness: 1.5, distanceFallOff: 1, scale: 1, samples: 12, screenSpaceRadius: false });
+    gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, rings: 2, samples: 12 });
+    gtao.blendIntensity = 0.75;
+    // AO at half resolution: the blend samples the AO texture by uv, so the main image stays full res
+    const baseSetSize = GTAOPass.prototype.setSize;
+    gtao.setSize = function (w, h) { baseSetSize.call(this, Math.max(1, Math.round(w * 0.5)), Math.max(1, Math.round(h * 0.5))); };
+    // keep the far-plane sky dome, sprites and see-through effects out of the normal/depth prepass
+    const dome = g.world?.sky?.dome;
+    gtao._overrideVisibility = function () {
+      const cache = this._visibilityCache;
+      this.scene.traverse((o) => {
+        if (!o.visible) return;
+        const m = o.material;
+        if (o === dome || o.isPoints || o.isLine || o.isLine2 || o.isSprite || o.userData?.noAO
+          || (m && !Array.isArray(m) && (m.transparent || m.depthWrite === false))) {
+          o.visible = false;
+          cache.push(o);
+        }
+      });
+    };
+    return gtao;
+  }
+
+  _fail(e) {
+    if (!this.failed) console.warn('[RenderPipeline] post-processing failed, falling back to plain render:', e?.message ?? e);
+    this.failed = true;
+    this.initError = this.initError ?? e;
+    this._usePlain();
+  }
+
+  // ---------------------------------------------------------------------------
+
+  render(dt = 1 / 60) {
+    const g = this.game;
+    const r = g.renderer;
+    r.info.reset?.();
+    this._decay(dt);
+    this._trackFrameTime();
+    if (this.quality === 'low' || !this.composer || this.failed) {
+      r.render(g.scene, g.camera);
+      return;
+    }
+    try {
+      this._updateUniforms();
+      this.composer.render(dt);
+    } catch (e) {
+      this._fail(e);
+      r.setRenderTarget(null);
+      r.render(g.scene, g.camera);
+    }
+  }
+
+  resize(w, h) {
+    if (!this.composer || this.failed) return;
+    try { this.composer.setSize(w, h); } catch (e) { this._fail(e); }
+  }
+
+  /** Screen flash for big hits. intensity 0..1; color 'white' (default), 'red', hex or THREE.Color. */
+  hitFlash(intensity = 0.5, color) {
+    const i = Math.min(1, Math.max(0, +intensity || 0));
+    if (i <= 0 || i < this.flash * 0.8) return;
+    let c = WHITE;
+    if (color === 'red') c = RED;
+    else if (color != null && color !== 'white') c = color.isColor ? color : new THREE.Color(color);
+    this.flashColor.copy(c);
+    this.flashEdge = c === RED ? 1 : 0;
+    this.flash = Math.max(this.flash, i);
+  }
+
+  /** Radial RGB split, 0..1 (adds, capped at 1), decays in ~0.5 s. */
+  chromaticPulse(amount = 0.3) {
+    const a = Math.max(0, +amount || 0);
+    this.ca = Math.min(1, this.ca + a);
   }
 
   dispose() {
-    for (const o of [this.sceneRT, this.ldrRT, this._depthRT, this.ae, this.bloom, this.composite, this.fxaa, this.quad, this.smaa, this.gtao]) o?.dispose?.();
+    for (const u of this._unsub) u?.();
+    this._unsub.length = 0;
+    this.composer?.dispose?.();
   }
 
-  // ------------------------------------------------------------------------------------------
-  // internals
-  // ------------------------------------------------------------------------------------------
-
-  _fail(e) {
-    if (this.failed) return;
-    this.failed = true;
-    console.warn('[RenderPipeline] disabled after error:', e);
-    const r = this.game.renderer;
-    r.info.autoReset = true;
-    r.autoClear = true;
-    r.setRenderTarget(null);
+  get stats() {
+    return { quality: this.quality, composer: !!this.composer && !this.failed, frameMs: +this.frameMs.toFixed(2), scale: SCALE_STEPS[this.scaleIndex] };
   }
 
-  _onDamage(e) {
-    if (!this.autoImpactFx || !e?.center || (e.power ?? 0) < 6000) return;
-    const d = this.game.camera.position.distanceTo(e.center);
-    const reach = 25 + Math.sqrt(e.power) * 0.5;
-    if (d > reach) return;
-    const k = Math.min(1, e.power / 40000) * (1 - d / reach);
-    this.chromaticPulse(0.25 + 0.6 * k);
-    if (e.power >= 20000) this.hitFlash(0.15 + 0.35 * k);
+  // ---------------------------------------------------------------------------
+
+  _decay(dt) {
+    const d = Math.min(Math.max(dt, 0), 0.1);
+    this.ca *= Math.exp(-d * 5);
+    if (this.ca < 0.002) this.ca = 0;
+    this.flash *= Math.exp(-d * (this.flashEdge ? 6 : 9));
+    if (this.flash < 0.004) this.flash = 0;
   }
 
-  _minScale() {
-    const h = window.innerHeight * this.basePR;
-    return THREE.MathUtils.clamp(270 / Math.max(h, 1), 0.5, 1);
+  _camFalloff(pos, range) {
+    if (!pos) return 1;
+    const d = this.game.camera.position.distanceTo(pos);
+    return 1 / (1 + d / range);
   }
 
-  _applyScale(s, force = false) {
-    s = THREE.MathUtils.clamp(Math.round(s * 20) / 20, this._minScale(), 1);
-    if (!force && s === this._scale) return;
-    this._scale = s;
-    const r = this.game.renderer;
-    r.setPixelRatio(this.basePR * s);
-    r.setSize(window.innerWidth, window.innerHeight, false);
-    this._resizeTargets();
+  _onDamage(d) {
+    if (!d || d.noFx) return;
+    const p = d.power ?? 0;
+    if (p < 400) return; // beam / punch chip damage arrives every frame: ignore
+    const k = Math.min(0.45, Math.log10(p / 400) * 0.14 + 0.04);
+    const a = k * this._camFalloff(d.center, 60);
+    if (a > this.ca) this.ca = a; // max, not add: rapid hits don't stack into a smear
   }
 
-  _resizeTargets() {
-    if (!this.sceneRT) return;
-    const r = this.game.renderer;
-    const size = r.getDrawingBufferSize(_v2d);
-    const w = Math.max(1, size.x), h = Math.max(1, size.y);
-    if (w === this.stats.width && h === this.stats.height) return;
-    this.sceneRT.setSize(w, h);
-    this.ldrRT.setSize(w, h);
-    this._depthRT?.setSize(w, h);
-    this.bloom.setSize(w, h);
-    this.smaa?.setSize(w, h);
-    this.gtao?.setSize(Math.max(1, w >> 1), Math.max(1, h >> 1));
-    this.fxaa.uniforms.uTexel.value.set(1 / w, 1 / h);
-    this.composite.uniforms.uRes.value.set(w, h);
-    this.stats.width = w; this.stats.height = h;
+  _onCollapse(d) {
+    const a = 0.25 * this._camFalloff(d?.position, 80);
+    if (a > this.ca) this.ca = a;
   }
 
-  _measure(dt, adapt) {
+  _onHeroDamaged(d) {
+    const max = this.game.hero?.stats?.maxHealth ?? 1000;
+    const i = Math.min(0.45, ((d?.amount ?? 0) / max) * 3);
+    if (i > 0.04) this.hitFlash(i, 'red');
+  }
+
+  _trackFrameTime() {
     const now = performance.now();
-    const ft = this._lastNow ? now - this._lastNow : dt * 1000;
+    const ms = this._lastNow ? Math.min(now - this._lastNow, 100) : 16.7;
     this._lastNow = now;
-    if (ft > 0 && ft < 250) this._ftAvg += (ft - this._ftAvg) * 0.08;
-    const s = this.stats;
-    s.ms = +this._ftAvg.toFixed(2);
-    s.fps = Math.round(1000 / this._ftAvg);
-    s.scale = this._scale;
-    s.quality = this.quality;
-    s.aa = this.aa; s.ao = !!this._aoOn; s.bloomLevels = this.bloom?.levels ?? 0;
-    if (adapt) this._dynres();
-  }
-
-  /** Hold ~55-60 fps: drop fast when slow, climb slowly when there is headroom; back off if climbing failed. */
-  _dynres() {
-    if (!this.dynamicResolution || this._frame < 30) return;
-    const t = this._time;
-    const ft = this._ftAvg;
-    if (ft > 20.5 && t - this._lastScaleChange > 0.75 && this._scale > this._minScale()) {
-      if (t - this._lastUpscale < 4) this._upBlockUntil = t + 20; // that step up was too much: stay down longer
-      this._lastScaleChange = t;
-      this._applyScale(this._scale - (ft > 28 ? 0.15 : 0.08));
-    } else if (ft < 17.4 && t - this._lastScaleChange > 3 && t > this._upBlockUntil && this._scale < 1) {
-      this._lastScaleChange = t;
-      this._lastUpscale = t;
-      this._applyScale(this._scale + 0.05);
+    this.frameMs += (ms - this.frameMs) * 0.05;
+    if (!this.dynamicResolution) return;
+    const dt = ms / 1000;
+    this._cooldown -= dt;
+    if (this._cooldown > 0) return;
+    const last = SCALE_STEPS.length - 1;
+    if (this.frameMs > 20 && this.scaleIndex < last) {
+      // dropping right after a raise means the raise didn't fit: wait longer before trying again
+      if (this._justRaised) this._raiseWait = Math.min(this._raiseWait * 2, 40);
+      this._setScale(this.scaleIndex + 1);
+      this._justRaised = false;
+      this._steadyT = 0;
+      return;
+    }
+    if (this.scaleIndex > 0) {
+      // < 14 ms raises quickly (high refresh displays); steady ~vsync on 60 Hz raises after a wait
+      if (this.frameMs < 14) this._steadyT += 10 * dt;
+      else if (this.frameMs < 17.5) this._steadyT += dt;
+      else this._steadyT = 0;
+      if (this._steadyT > this._raiseWait) {
+        this._setScale(this.scaleIndex - 1);
+        this._justRaised = true;
+        this._steadyT = 0;
+      }
+    } else if (this._cooldown < -8) {
+      this._justRaised = false; // held full res for a while: the last raise was fine
     }
   }
 
-  _updateFeel(dt) {
-    const g = this.grade, u = this.composite.uniforms, cam = this.game.camera;
-    this._ca *= Math.exp(-dt * 5.5);
-    this._flash *= Math.exp(-dt * 11);
-    if (this._ca < 0.002) this._ca = 0;
-    if (this._flash < 0.004) this._flash = 0;
-
-    // camera velocity -> motion-blur-lite focus of expansion; fovKick -> radial speed blur
-    cam.getWorldPosition(_v);
-    if (dt > 0) {
-      _v2.copy(_v).sub(this._prevCamPos).divideScalar(dt);
-      if (_v2.lengthSq() < 600 * 600) this._camVel.lerp(_v2, 1 - Math.exp(-dt * 10));
+  _setScale(i) {
+    this.scaleIndex = i;
+    this._cooldown = 1.5;
+    const pr = this.basePixelRatio * SCALE_STEPS[i];
+    try {
+      if (this.quality === 'low' || !this.composer || this.failed) this.game.renderer.setPixelRatio(pr);
+      else this.composer.setPixelRatio(pr);
+    } catch (e) {
+      this._fail(e);
     }
-    this._prevCamPos.copy(_v);
-    const speed = this._camVel.length();
-    let blur = 0;
-    const cx = 0.5, cy = 0.5;
-    let bx = cx, by = cy;
-    const kick = this.game.cameraRig?.fovKick ?? 0;
-    const fovBlur = THREE.MathUtils.smoothstep(kick, 3, 18) * 0.05;
-    if (this.tier.motionBlur && speed > 30) {
-      cam.getWorldDirection(_fwd);
-      const fwdness = _v2.copy(this._camVel).normalize().dot(_fwd);
-      if (fwdness > 0.25) {
-        _v2.multiplyScalar(50).add(_v).project(cam);
-        bx = THREE.MathUtils.clamp(_v2.x * 0.5 + 0.5, 0.15, 0.85);
-        by = THREE.MathUtils.clamp(_v2.y * 0.5 + 0.5, 0.15, 0.85);
-        blur = THREE.MathUtils.smoothstep(speed, 35, 160) * 0.045 * fwdness;
+  }
+
+  _updateUniforms() {
+    const g = this.game;
+    const P = this.passes;
+    const sky = g.world?.sky;
+    const nf = sky?.nightFactor ?? g.world?.nightFactor ?? 0;
+    const rain = g.weather?.rain ?? 0;
+
+    // bloom: only genuinely bright things by day (sun, glints, fx), lit windows / lamps at night
+    P.bloom.threshold = THREE.MathUtils.lerp(1.1, 0.72, nf);
+
+    const U = P.grade.uniforms;
+    U.uLift.value.setScalar(-0.035 + nf * 0.01);
+    U.uGammaExp.value.setScalar(1.05);
+    U.uGain.value.set(1.035, 1.03, 1.025);
+    U.uSat.value = (1.14 - nf * 0.06) * (1 - rain * 0.18);
+    U.uShadowTint.value.lerpVectors(DAY_SHADOW, NIGHT_SHADOW, nf);
+    U.uHighTint.value.lerpVectors(DAY_HIGH, NIGHT_HIGH, nf);
+    U.uCA.value = this.ca * 0.014;
+    U.uFlash.value = this.flash * 0.6;
+    U.uFlashEdge.value = this.flashEdge;
+    U.uFlashColor.value.set(this.flashColor.r, this.flashColor.g, this.flashColor.b);
+    this._seed = (this._seed + 1) % 97;
+    U.uSeed.value = this._seed;
+
+    if (this.quality === 'high' && P.shafts) this._updateShafts(sky, nf);
+  }
+
+  _updateShafts(sky, nf) {
+    const P = this.passes;
+    const cam = this.game.camera;
+    const sunDir = sky?.sunDir;
+    let strength = 0;
+    if (sunDir && sunDir.y > -0.05) {
+      cam.getWorldDirection(this._fwd);
+      const facing = this._fwd.dot(sunDir);
+      if (facing > 0.05) {
+        const v = this._v.copy(cam.position).addScaledVector(sunDir, 1000).project(cam);
+        const sx = v.x * 0.5 + 0.5;
+        const sy = v.y * 0.5 + 0.5;
+        const off = Math.max(0, Math.abs(sx - 0.5) - 0.5, Math.abs(sy - 0.5) - 0.5);
+        strength = 0.55 * (1 - nf) * THREE.MathUtils.smoothstep(facing, 0.05, 0.45) * (1 - THREE.MathUtils.smoothstep(off, 0, 0.35));
+        P.shafts.uniforms.uSun.value.set(sx, sy);
       }
     }
-    if (fovBlur > blur) { const k = blur / fovBlur; bx = cx + (bx - cx) * k; by = cy + (by - cy) * k; blur = fovBlur; }
-    this._blurCenter.lerp(_v2d.set(bx, by), 1 - Math.exp(-dt * 8));
-    u.uBlur.value = blur;
-    u.uBlurCenter.value.copy(this._blurCenter);
-
-    u.uCA.value = (g.chromaticAberration ?? 0) * 0.01 + this._ca * 0.018;
-    const fa = Math.min(1, this._flash) * 0.6;
-    u.uFlash.value.set(this._flashColor.r, this._flashColor.g, this._flashColor.b, fa);
-
-    // grade -> uniforms (cheap; lets time-of-day tweak `grade` live)
-    u.uEVBias.value = g.exposure;
-    u.uBloomStrength.value = g.bloomStrength * (1 + this._flash * 1.5);
-    const tmp = THREE.MathUtils.clamp(g.temperature, -1, 1), tint = THREE.MathUtils.clamp(g.tint ?? 0, -1, 1);
-    const wb = u.uWB.value.set(1 + 0.12 * tmp, 1 + 0.06 * tint, 1 - 0.12 * tmp);
-    wb.divideScalar(wb.x * 0.2126 + wb.y * 0.7152 + wb.z * 0.0722);
-    u.uContrast.value = g.contrast;
-    u.uSat.value = g.saturation;
-    u.uLift.value.fromArray(g.lift);
-    u.uGamma.value.fromArray(g.gamma);
-    u.uGain.value.fromArray(g.gain);
-    u.uShadowTint.value.fromArray(g.shadowTint);
-    u.uHighTint.value.fromArray(g.highlightTint);
-    u.uVignette.value = g.vignette;
-    u.uGrain.value = g.grain ?? this.tier.grain;
-    u.uTime.value = this._time;
-    const tm = g.toneMapper === 'agx' ? 1 : 0;
-    if (this.composite.defines.TONEMAP !== tm) { this.composite.defines.TONEMAP = tm; this.composite.needsUpdate = true; }
-    if (this._aoOn) u.uAOStrength.value = g.aoStrength;
-
-    const bp = this.bloom.prefilter.uniforms;
-    bp.uThreshold.value = g.bloomThreshold; bp.uKnee.value = g.bloomKnee; bp.uGrey.value = g.bloomGrey; bp.uEVBias.value = g.exposure;
-  }
-
-  _render(dt) {
-    const game = this.game, r = game.renderer, scene = game.scene, cam = game.camera;
-    this._time += dt;
-    this._frame++;
-    r.info.reset();
-    this._resizeTargets();
-    if (this._warmPending) { this._warmPending = false; this.warmup(); }
-    this._updateFeel(dt);
-
-    const autoClear = r.autoClear;
-    r.autoClear = false;
-
-    // 1. scene -> HDR
-    r.setRenderTarget(this.sceneRT);
-    r.clear(true, true, true);
-    const soft = this._wantDepth;
-    if (soft) cam.layers.disable(SOFT_LAYER);
-    r.render(scene, cam);
-    if (soft) this._renderSoftLayer(r, scene, cam);
-
-    // 2. eye adaptation (GPU only)
-    this._aeAcc += dt;
-    if (this._frame % this.tier.aeEvery === 0 || this.ae.reset) {
-      const g = this.grade;
-      this.ae.update(r, this.sceneRT.texture, this._aeAcc, {
-        key: g.exposureKey, minEV: g.minEV, maxEV: g.maxEV, speedUp: g.adaptSpeedUp, speedDown: g.adaptSpeedDown,
-        manualEV: g.autoExposure ? null : g.manualEV,
-      });
-      this._aeAcc = 0;
-    }
-
-    // 3. AO (high)
-    if (this._aoOn) {
-      this.gtao.render(r, null, this.sceneRT);
-      this.composite.uniforms.tAO.value = this.gtao.gtaoMap;
-    }
-
-    // 4. bloom
-    this.bloom.render(r, this.sceneRT.texture, this.sceneRT.width, this.sceneRT.height, this.ae.texture);
-
-    // 5. composite -> LDR
-    const u = this.composite.uniforms;
-    u.tBloom.value = this.bloom.texture;
-    u.tAdapt.value = this.ae.texture;
-    this.quad.material = this.composite;
-    r.setRenderTarget(this.ldrRT);
-    this.quad.render(r);
-
-    // 6. AA -> screen
-    if (this.aa === 'smaa' && this.smaa && !this._smaaBroken) {
-      this.smaa.render(r, null, this.ldrRT);
-    } else {
-      this.fxaa.uniforms.tSrc.value = this.ldrRT.texture;
-      this.quad.material = this.fxaa;
-      r.setRenderTarget(null);
-      this.quad.render(r);
-    }
-
-    r.autoClear = autoClear;
-    this._measure(dt, true);
-  }
-
-  /** Copy depth, then draw SOFT_LAYER-only objects over the HDR target (they may sample depthTexture). */
-  _renderSoftLayer(r, scene, cam) {
-    r.initRenderTarget(this.depthRT);
-    r.copyTextureToTexture(this.sceneRT.depthTexture, this.depthRT.depthTexture);
-    const mask = cam.layers.mask;
-    const bg = scene.background;
-    const shadowAuto = r.shadowMap.autoUpdate;
-    cam.layers.set(SOFT_LAYER);
-    scene.background = null;
-    r.shadowMap.autoUpdate = false;
-    r.setRenderTarget(this.sceneRT);
-    r.render(scene, cam);
-    r.shadowMap.autoUpdate = shadowAuto;
-    scene.background = bg;
-    cam.layers.mask = mask;
+    P.shafts.enabled = strength > 0.01;
+    const U = P.shafts.uniforms;
+    U.uStrength.value = strength;
+    const s = this.game.renderer.getSize(this._size);
+    U.uAspect.value = s.x / Math.max(1, s.y);
+    const sc = sky?.uniforms?.uSunColor?.value;
+    if (sc) U.uTint.value.set(sc.r, sc.g, sc.b);
   }
 }
-
-const _v2d = new THREE.Vector2();
-
-// Lazily created depth copy target (the attached sceneRT depth can't be sampled while it's bound).
-Object.defineProperty(RenderPipeline.prototype, 'depthRT', {
-  get() {
-    if (!this.sceneRT) return null;
-    if (!this._depthRT) {
-      this._depthRT = new THREE.WebGLRenderTarget(this.sceneRT.width, this.sceneRT.height, {
-        type: THREE.UnsignedByteType, format: THREE.RedFormat, depthBuffer: true, generateMipmaps: false,
-        depthTexture: new THREE.DepthTexture(this.sceneRT.width, this.sceneRT.height, THREE.UnsignedIntType),
-      });
-      this._depthRT.depthTexture.minFilter = this._depthRT.depthTexture.magFilter = THREE.NearestFilter;
-      this.game.renderer.initRenderTarget(this._depthRT);
-    }
-    return this._depthRT;
-  },
-});

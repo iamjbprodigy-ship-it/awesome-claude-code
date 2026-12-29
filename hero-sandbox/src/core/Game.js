@@ -12,12 +12,18 @@ import { UI } from '../ui/UI.js';
 import { Hero } from '../player/Hero.js';
 import { POWER_SETS } from '../powers/index.js';
 import { RenderPipeline } from '../render/RenderPipeline.js';
+import { Weather } from '../world/Weather.js';
+import { Surfaces } from '../world/Surfaces.js';
+import { HeroMotion } from '../player/Motion.js';
+import { Perf, freezeStatic } from './Perf.js';
 
 /**
  * Root object. Everything receives `game` and reaches siblings through it:
  *   game.R (Rapier), game.renderer, game.scene, game.camera, game.cameraRig
  *   game.physics, game.input, game.events, game.fx, game.audio
  *   game.world (City), game.destruction, game.npcs, game.ui, game.hero
+ *   game.weather (wind/rain/wet), game.surfaces, game.heroMotion, game.renderPipeline
+ *   game.missions, game.progress (set by npcs.init)
  *   game.time (real seconds), game.timeScale (world time multiplier; hero runs in real time)
  *   game.quality: 'low'|'medium'|'high'  (auto-picked; systems should scale budgets with it)
  *
@@ -57,12 +63,26 @@ export class Game {
     this.audio = new AudioSystem(this);
     this.cameraRig = new CameraRig(this);
 
+    const step = async (p, label) => {
+      this.events.emit('load:progress', { p, label });
+      await new Promise((r) => setTimeout(r)); // let the loading bar repaint
+    };
+    await step(0.05, 'Laying out the city');
     this.world = new City(this);
     await this.world.build();
+    await step(0.45, 'Making buildings breakable');
     this.destruction = new Destruction(this);
     this.destruction.init();
+    await step(0.7, 'Bringing in the weather');
+    this.weather = new Weather(this);
+    this.weather.init();
+    this.surfaces = new Surfaces(this);
+    this.surfaces.init();
+    this.heroMotion = new HeroMotion(this);
+    await step(0.78, 'Filling the streets');
     this.npcs = new NPCManager(this);
     this.npcs.init();
+    await step(0.92, 'Setting up the camera');
     this.ui = new UI(this);
     this.ui.init();
     this.renderPipeline = new RenderPipeline(this);
@@ -70,6 +90,11 @@ export class Game {
 
     addEventListener('resize', () => this.resize());
     this.resize();
+
+    this.perf = new Perf(this);
+    freezeStatic(this.scene);
+    this.perf.lod.scan(this.scene);
+    await step(1, 'Ready');
   }
 
   resize() {
@@ -80,11 +105,11 @@ export class Game {
   }
 
   /** Spawn (or swap to) the hero with the given power set id. */
-  selectHero(id, opts = {}) {
+  selectHero(id) {
     const Cls = POWER_SETS.find((p) => p.id === id) ?? POWER_SETS[0];
     let pos = null;
     if (this.hero) {
-      pos = opts.atSpawn ? null : this.hero.position.clone();
+      pos = this.hero.position.clone();
       this.hero.dispose();
     }
     this.timeScale = 1;
@@ -109,14 +134,14 @@ export class Game {
    * @param {THREE.Vector3} center
    * @param {number} radius   meters
    * @param {number} power    damage at center (100 = a strong human punch... 5000 = tank shell, 50000 = city-block smash)
-   * @param {object} opts     { kind: 'blunt'|'impact'|'fire'|'ice'|'energy'|'explosive'|'electric', fromHero?: bool, noHeroDamage?: bool,
+   * @param {object} opts     { kind: 'blunt'|'impact'|'fire'|'ice'|'energy'|'explosive'|'electric', fromHero?: bool,
    *                            direction?: Vector3, impulse?: number (physics push, N·s), noFx?: bool }
    */
   damage(center, radius, power, opts = {}) {
     const info = { center, radius, power, ...opts };
     this.destruction.damageSphere(info);
     this.npcs.damageSphere(info);
-    if (!opts.fromHero && !opts.noHeroDamage && this.hero) {
+    if (!opts.fromHero && this.hero) {
       const d = this.hero.position.distanceTo(center);
       if (d < radius) this.hero.takeDamage(power * (1 - d / radius), { ...opts, direction: this.hero.position.clone().sub(center).normalize() });
     }
@@ -164,15 +189,13 @@ export class Game {
   // ---------------------------------------------------------------------------
 
   start() {
-    this._last = performance.now();
+    this.clock = new THREE.Clock();
     this.fpsAvg = 60;
     this.renderer.setAnimationLoop(() => this.frame());
   }
 
   frame() {
-    const now = performance.now();
-    const dt = Math.min((now - this._last) / 1000, 1 / 20);
-    this._last = now;
+    const dt = Math.min(this.clock.getDelta(), 1 / 20);
     this.fpsAvg += (1 / Math.max(dt, 1e-4) - this.fpsAvg) * 0.05;
     this.input.update();
     if (this.input.pressed('pause')) this.ui.togglePause?.();
@@ -181,10 +204,13 @@ export class Game {
       this._updateHitStop();
       const wdt = dt * this.timeScale;
       this.hero?.update(dt);
+      if (this.hero) this.heroMotion.update(this.hero, dt);
       this.npcs.update(wdt);
       this.destruction.update(wdt);
       this.physics.step(wdt);
       this.world.update(dt);
+      this.weather.update(dt);
+      this.surfaces.update(dt);
       this.fx.update(wdt);
     }
     this.cameraRig.update(dt);
@@ -192,6 +218,7 @@ export class Game {
     this.ui.update(dt);
     this.input.endFrame();
     this.renderPipeline.render(dt);
+    this.perf?.update(dt);
   }
 }
 
