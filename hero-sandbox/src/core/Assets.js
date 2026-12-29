@@ -8,6 +8,12 @@ import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 
 const cache = new Map();
 const gltf = new GLTFLoader();
+// Embedded model textures load through <img> (TextureLoader), not fetch(blob:), which strict
+// page security policies can refuse.
+gltf.register((parser) => {
+  parser.textureLoader = new THREE.TextureLoader(parser.options.manager);
+  return { name: 'img-textures' };
+});
 const tex = new THREE.TextureLoader();
 const hdr = new HDRLoader();
 
